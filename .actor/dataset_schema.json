@@ -1,0 +1,83 @@
+{
+  "actorSpecification": 1,
+  "fields": {
+    "hotel_id": "Hotel ID",
+    "hotel_name": "Hotel Name",
+    "review_id": "Review ID",
+    "rating": "Rating",
+    "title": "Review Title",
+    "review_text": "Review Text",
+    "published_date": "Published Date",
+    "stay_date": "Stay Date",
+    "traveler_type": "Traveler Type",
+    "traveler_name": "Traveler Name",
+    "traveler_location": "Traveler Location",
+    "language": "Language",
+    "helpful_votes": "Helpful Votes",
+    "review_sentiments": "Review Sentiments",
+    "guest_photos": "Guest Photos",
+    "management_response_title": "Management Response Title",
+    "response_text": "Management Response",
+    "property_url": "Property URL",
+    "source_url": "Source API URL",
+    "scraped_at": "Scraped At"
+  },
+  "views": {
+    "overview": {
+      "title": "Overview",
+      "transformation": {
+        "fields": [
+          "hotel_name",
+          "rating",
+          "title",
+          "review_text",
+          "published_date",
+          "traveler_type",
+          "traveler_name",
+          "property_url"
+        ]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "hotel_name": {
+            "label": "Hotel",
+            "format": "text"
+          },
+          "rating": {
+            "label": "Rating",
+            "format": "number"
+          },
+          "title": {
+            "label": "Title",
+            "format": "text"
+          },
+          "review_text": {
+            "label": "Review",
+            "format": "text"
+          },
+          "published_date": {
+            "label": "Published",
+            "format": "text"
+          },
+          "traveler_type": {
+            "label": "Traveler Type",
+            "format": "text"
+          },
+          "review_sentiments": {
+            "label": "Sentiments",
+            "format": "text"
+          },
+          "traveler_name": {
+            "label": "Traveler",
+            "format": "text"
+          },
+          "property_url": {
+            "label": "Property URL",
+            "format": "link"
+          }
+        }
+      }
+    }
+  }
+}

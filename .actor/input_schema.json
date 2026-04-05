@@ -1,0 +1,44 @@
+{
+  "title": "Expedia Reviews Scraper",
+  "description": "Extract guest reviews from Expedia hotel pages using live property review data flows.",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "startUrl": {
+      "title": "Expedia hotel URL",
+      "type": "string",
+      "description": "Hotel page URL (Hotel-Information page recommended).",
+      "editor": "textfield",
+      "prefill": "https://www.expedia.com/London-Hotels-London-Heathrow-Marriott-Hotel.h438504.Hotel-Information"
+    },
+    "results_wanted": {
+      "title": "Maximum reviews",
+      "type": "integer",
+      "description": "Maximum number of review items to save.",
+      "minimum": 1,
+      "default": 20,
+      "prefill": 20,
+      "editor": "number"
+    },
+    "max_pages": {
+      "title": "Maximum review pages",
+      "type": "integer",
+      "description": "Maximum number of Expedia review API pages to request.",
+      "minimum": 1,
+      "default": 8,
+      "prefill": 8,
+      "editor": "number"
+    },
+    "proxyConfiguration": {
+      "title": "Proxy configuration",
+      "type": "object",
+      "description": "Residential proxy is strongly recommended for reliable extraction.",
+      "editor": "proxy",
+      "default": {
+        "useApifyProxy": false
+      }
+    }
+  },
+  "required": [],
+  "additionalProperties": false
+}
