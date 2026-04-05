@@ -11,6 +11,12 @@
       "editor": "textfield",
       "prefill": "https://www.expedia.com/London-Hotels-London-Heathrow-Marriott-Hotel.h438504.Hotel-Information"
     },
+    "hotelId": {
+      "title": "Expedia hotel ID",
+      "type": "string",
+      "description": "Optional. Enter property ID directly (digits only), for example: 438504.",
+      "editor": "textfield"
+    },
     "results_wanted": {
       "title": "Maximum reviews",
       "type": "integer",

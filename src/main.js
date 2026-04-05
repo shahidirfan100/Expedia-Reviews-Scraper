@@ -81,16 +81,161 @@ function normalizeSentimentLabel(value) {
     return lowerCased.charAt(0).toUpperCase() + lowerCased.slice(1);
 }
 
+function normalizeUrlInput(input) {
+    const normalizeString = (value) => {
+        const cleaned = cleanText(value);
+        if (!cleaned) return undefined;
+
+        const extracted = cleaned.match(/https?:\/\/[^\s<>"']+/i)?.[0] || cleaned;
+        return extracted
+            .replace(/^[\s"'`<[({]+/, '')
+            .replace(/[\s"'`>\])}.,;!?]+$/, '');
+    };
+
+    if (typeof input === 'string') return normalizeString(input);
+    if (Array.isArray(input)) {
+        for (const value of input) {
+            const normalized = normalizeUrlInput(value);
+            if (normalized) return normalized;
+        }
+        return undefined;
+    }
+
+    if (input && typeof input === 'object') {
+        const candidate = normalizeUrlInput(input.url)
+            || normalizeUrlInput(input.href)
+            || normalizeUrlInput(input.startUrl)
+            || normalizeUrlInput(input.requests?.[0]?.url);
+        if (candidate) return candidate;
+    }
+
+    return undefined;
+}
+
+function getUrlCandidates(url) {
+    const normalized = normalizeUrlInput(url);
+    if (!normalized) return [];
+
+    const candidates = [normalized];
+    let current = normalized;
+    for (let index = 0; index < 2; index++) {
+        try {
+            const decoded = decodeURIComponent(current);
+            if (!decoded || decoded === current) break;
+            candidates.push(decoded);
+            current = decoded;
+        } catch {
+            break;
+        }
+    }
+
+    return uniqueValues(candidates);
+}
+
 function extractHotelIdFromUrl(url) {
-    const match = String(url).match(/\.h(\d+)\./i);
-    return match ? match[1] : undefined;
+    const candidates = getUrlCandidates(url);
+    if (!candidates.length) return undefined;
+
+    for (const candidate of candidates) {
+        const pathMatch = candidate.match(/\.h(\d+)(?:\.|$|\?|#|\/)/i);
+        if (pathMatch) return pathMatch[1];
+    }
+
+    const parameterNames = ['hotelId', 'hotelid', 'propertyId', 'propertyid', 'selectedHotelId', 'hotel-id', 'selected'];
+
+    for (const candidate of candidates) {
+        let parsedUrl;
+        try {
+            parsedUrl = new URL(candidate);
+        } catch {
+            continue;
+        }
+
+        for (const parameterName of parameterNames) {
+            const value = cleanText(parsedUrl.searchParams.get(parameterName));
+            const digits = value?.match(/^\d+$/)?.[0] || value?.match(/(\d{4,})/)?.[1];
+            if (digits) return digits;
+        }
+    }
+
+    for (const candidate of candidates) {
+        const paramMatch = candidate.match(/[?&](?:hotelId|hotelid|propertyId|propertyid|selectedHotelId|hotel-id|selected)=([^&#]+)/i);
+        const digits = paramMatch?.[1]?.match(/(\d{4,})/)?.[1];
+        if (digits) return digits;
+    }
+
+    return undefined;
+}
+
+function normalizeHotelIdInput(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+        const normalizedNumber = Math.trunc(value);
+        return normalizedNumber > 0 ? String(normalizedNumber) : undefined;
+    }
+
+    const cleaned = cleanText(value);
+    if (!cleaned) return undefined;
+
+    const direct = cleaned.match(/^\d+$/)?.[0];
+    if (direct) return direct;
+
+    const extracted = cleaned.match(/(?:^|[^\d])(\d{3,})(?:[^\d]|$)/)?.[1];
+    return extracted || undefined;
 }
 
 function extractHotelNameFromUrl(url) {
-    const match = String(url).match(/\/([^/]+)\.h\d+\./i);
-    if (!match) return undefined;
-    const slug = match[1];
-    return cleanText(slug.replace(/^[^-]+-Hotels-/i, '').replace(/-/g, ' '));
+    const candidates = getUrlCandidates(url);
+    if (!candidates.length) return undefined;
+
+    const extractFromCandidate = (candidate) => {
+        const match = candidate.match(/\/([^/]+)\.h\d+(?:\.|$|\?|#|\/)/i);
+        if (!match) return undefined;
+        const slug = match[1];
+        return cleanText(slug.replace(/^[^-]+-Hotels-/i, '').replace(/-/g, ' '));
+    };
+
+    for (const candidate of candidates) {
+        const name = extractFromCandidate(candidate);
+        if (name) return name;
+    }
+
+    return undefined;
+}
+
+function buildCanonicalPropertyUrl(url, hotelId) {
+    const rawUrl = normalizeUrlInput(url);
+    if (!rawUrl) return undefined;
+    if (!hotelId) return rawUrl;
+
+    try {
+        const parsedUrl = new URL(rawUrl);
+        const normalizedPath = parsedUrl.pathname.match(new RegExp(`^(.*?\\.h${hotelId})(?:\\.|$|/)`, 'i'));
+
+        if (normalizedPath) {
+            return `${parsedUrl.origin}${normalizedPath[1]}.Hotel-Information`;
+        }
+
+        const pathSegments = parsedUrl.pathname.split('/').filter(Boolean);
+        const lastSegment = pathSegments[pathSegments.length - 1] || '';
+        if (lastSegment) {
+            const slugWithoutQuery = lastSegment.replace(/[?#].*$/, '');
+            const baseSlug = slugWithoutQuery.split('.h')[0];
+            if (baseSlug) {
+                const parentPath = pathSegments.slice(0, -1).join('/');
+                const normalizedBase = baseSlug.toLowerCase() === 'hotel-information' ? 'Hotel-Information' : baseSlug;
+                const prefix = parentPath ? `/${parentPath}` : '';
+                return `${parsedUrl.origin}${prefix}/${normalizedBase}.h${hotelId}.Hotel-Information`;
+            }
+        }
+
+        return `${parsedUrl.origin}/Hotel-Information.h${hotelId}.Hotel-Information`;
+    } catch {
+        return rawUrl;
+    }
+}
+
+function buildFallbackPropertyUrl(hotelId) {
+    return `https://www.expedia.com/Hotel-Information.h${hotelId}.Hotel-Information`;
 }
 
 function formatDateIso(date) {
@@ -264,25 +409,43 @@ async function callGraphQL({ graphqlUrl, referer, payload, proxyConfiguration, u
                 timeout: { request: 60000 },
             });
 
-            if (!Array.isArray(response.body) || !response.body[0]) {
+            let result;
+            if (Array.isArray(response.body)) {
+                result = response.body[0];
+            } else if (Array.isArray(response.body?.responses)) {
+                result = response.body.responses[0];
+            } else {
+                result = response.body;
+            }
+
+            if (!result || typeof result !== 'object') {
                 throw new Error('Unexpected GraphQL response shape');
             }
 
-            const result = response.body[0];
             if (Array.isArray(result.errors) && result.errors.length) {
                 throw new Error(result.errors.map((entry) => entry.message).filter(Boolean).join('; '));
+            }
+
+            if (!result.data || typeof result.data !== 'object') {
+                throw new Error('Unexpected GraphQL response shape');
             }
 
             return result.data;
         } catch (error) {
             lastError = error;
             const statusCode = error.response?.statusCode;
-            log.warning('GraphQL request failed', {
+            const details = {
                 operationName: payload.operationName,
                 attempt,
                 statusCode,
                 message: error.message,
-            });
+            };
+
+            if (attempt < 3) {
+                log.debug('GraphQL request failed, retrying', details);
+            } else {
+                log.warning('GraphQL request failed', details);
+            }
         }
     }
 
@@ -505,6 +668,7 @@ async function main() {
     const input = (await Actor.getInput()) || {};
     const {
         startUrl,
+        hotelId: hotelIdInput,
         results_wanted: resultsWantedRaw = 20,
         max_pages: maxPagesRaw = 8,
         proxyConfiguration: proxyInput,
@@ -513,19 +677,29 @@ async function main() {
     const resultsWanted = Number.isFinite(+resultsWantedRaw) ? Math.max(1, Math.min(500, +resultsWantedRaw)) : 20;
     const maxPages = Number.isFinite(+maxPagesRaw) ? Math.max(1, Math.min(50, +maxPagesRaw)) : 8;
 
-    if (!startUrl) {
-        throw new Error('Missing required input: startUrl');
-    }
+    const normalizedStartUrl = normalizeUrlInput(startUrl);
+    const hotelIdFromInput = normalizeHotelIdInput(hotelIdInput);
+    const hotelIdFromUrl = normalizedStartUrl ? extractHotelIdFromUrl(normalizedStartUrl) : undefined;
+    const hotelId = hotelIdFromInput || hotelIdFromUrl;
 
-    const hotelId = extractHotelIdFromUrl(startUrl);
     if (!hotelId) {
-        throw new Error('Could not extract Expedia property ID from startUrl');
+        throw new Error('Missing required input: provide either startUrl or hotelId');
     }
 
-    const hotelName = extractHotelNameFromUrl(startUrl);
+    if (hotelIdFromInput && normalizedStartUrl && hotelIdFromUrl && hotelIdFromInput !== hotelIdFromUrl) {
+        log.warning('Provided hotelId differs from ID detected in startUrl. Using provided hotelId.', {
+            hotelIdInput: hotelIdFromInput,
+            hotelIdFromUrl,
+        });
+    }
+
+    const propertyUrl = normalizedStartUrl
+        ? buildCanonicalPropertyUrl(normalizedStartUrl, hotelId)
+        : buildFallbackPropertyUrl(hotelId);
+    const hotelName = extractHotelNameFromUrl(propertyUrl) || extractHotelNameFromUrl(normalizedStartUrl);
     const scrapedAt = new Date().toISOString();
-    const referer = `${startUrl}${startUrl.includes('?') ? '&' : '?'}pwaDialog=product-reviews`;
-    const graphqlUrl = new URL('/graphql', startUrl).toString();
+    const referer = `${propertyUrl}?pwaDialog=product-reviews`;
+    const graphqlUrl = new URL('/graphql', propertyUrl).toString();
     const userAgent = randomUserAgent();
     const context = buildContext(crypto.randomUUID());
 
@@ -541,7 +715,8 @@ async function main() {
     }
 
     log.info('Starting Expedia review extraction', {
-        startUrl,
+        startUrl: normalizedStartUrl,
+        propertyUrl,
         hotelId,
         resultsWanted,
         maxPages,
@@ -551,7 +726,7 @@ async function main() {
     const metadata = {
         hotelId,
         hotelName,
-        propertyUrl: startUrl,
+        propertyUrl,
         sourceUrl: graphqlUrl,
         scrapedAt,
     };
@@ -578,7 +753,7 @@ async function main() {
     try {
         const propertyData = await callGraphQL({
             graphqlUrl,
-            referer: startUrl,
+            referer: propertyUrl,
             payload: buildPropertyReviewsPayload(hotelId, context, 0, PROPERTY_REVIEWS_PAGE_SIZE),
             proxyConfiguration,
             userAgent,
@@ -647,7 +822,7 @@ async function main() {
             ? null
             : await callGraphQL({
                 graphqlUrl,
-                referer: startUrl,
+                referer: propertyUrl,
                 payload: buildPropertyReviewsPayload(hotelId, context, startIndex, PROPERTY_REVIEWS_PAGE_SIZE),
                 proxyConfiguration,
                 userAgent,
@@ -671,7 +846,7 @@ async function main() {
     }
 
     if (saved === 0) {
-        throw new Error('No reviews extracted. Verify the startUrl points to an Expedia hotel page with reviews, and use residential proxies if the property blocks repeated requests.');
+        throw new Error('No reviews extracted. Verify the startUrl or hotelId points to an Expedia hotel page with reviews, and use residential proxies if the property blocks repeated requests.');
     }
 
     log.info('Finished successfully', {
