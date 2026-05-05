@@ -94,6 +94,13 @@ function cleanText(value) {
     return text || undefined;
 }
 
+function toSentenceCase(value) {
+    const cleaned = cleanText(value);
+    if (!cleaned) return undefined;
+
+    return cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase();
+}
+
 function uniqueValues(values) {
     return [...new Set(values.filter(Boolean))];
 }
@@ -293,6 +300,38 @@ function extractHotelNameFromUrl(url) {
     }
 
     return undefined;
+}
+
+function isPlaceholderHotelName(value) {
+    const normalized = cleanText(value)?.toLowerCase().replace(/[\s-]+/g, ' ');
+    return normalized === 'hotel information';
+}
+
+function decodeHtmlEntities(value) {
+    const cleaned = cleanText(value);
+    if (!cleaned) return undefined;
+
+    return cleaned
+        .replace(/&amp;/gi, '&')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;/gi, "'")
+        .replace(/&apos;/gi, "'")
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>');
+}
+
+function normalizeHotelName(value) {
+    let cleaned = decodeHtmlEntities(value);
+    if (!cleaned) return undefined;
+
+    cleaned = cleaned
+        .replace(/\s+Reviews,\s*Deals.*$/i, '')
+        .replace(/\s+Reviews?\s+and\s+Deals.*$/i, '')
+        .replace(/\s+Deals,\s*Photos.*$/i, '')
+        .replace(/\s*\|\s*Expedia.*$/i, '')
+        .trim();
+
+    return cleaned || undefined;
 }
 
 function buildCanonicalPropertyUrl(url, hotelId) {
@@ -652,11 +691,20 @@ function extractTravelerType(messages = []) {
         const text = cleanText(entry?.text);
         if (!text) continue;
 
-        if (/^Traveled with /i.test(text)) {
-            const stripped = text.replace(/^Traveled with /i, '');
-            for (const chunk of stripped.split(',')) {
-                const cleaned = cleanText(chunk);
-                if (cleaned) values.push(cleaned.charAt(0).toUpperCase() + cleaned.slice(1));
+        for (const chunk of text.split(',')) {
+            const cleaned = cleanText(chunk);
+            if (!cleaned) continue;
+
+            if (/^Traveled with /i.test(cleaned)) {
+                const stripped = cleaned.replace(/^Traveled with /i, '');
+                const formatted = toSentenceCase(stripped);
+                if (formatted) values.push(formatted);
+                continue;
+            }
+
+            if (/(traveler|traveller|couple|family|group|friends|children|kids|pet|pets|solo)/i.test(cleaned)) {
+                const formatted = toSentenceCase(cleaned);
+                if (formatted) values.push(formatted);
             }
         }
     }
@@ -733,6 +781,103 @@ function buildPropertyEnrichment(propertyReview) {
         management_response_title: managementResponse.title,
         response_text: managementResponse.text,
     });
+}
+
+function mergeArrayValues(existingValue, incomingValue) {
+    return uniqueValues([
+        ...(Array.isArray(existingValue) ? existingValue : []),
+        ...(Array.isArray(incomingValue) ? incomingValue : []),
+    ]);
+}
+
+function chooseScalarValue(key, existingValue, incomingValue) {
+    if (incomingValue === undefined) return existingValue;
+    if (existingValue === undefined) return incomingValue;
+
+    if (key === 'hotel_name') {
+        if (isPlaceholderHotelName(existingValue) && !isPlaceholderHotelName(incomingValue)) return incomingValue;
+        return existingValue;
+    }
+
+    if (typeof existingValue === 'string' && typeof incomingValue === 'string') {
+        if (incomingValue.length > existingValue.length && !isPlaceholderHotelName(incomingValue)) return incomingValue;
+    }
+
+    return existingValue;
+}
+
+function mergeReviewRecords(existingRecord, incomingRecord) {
+    if (!existingRecord) return incomingRecord;
+    if (!incomingRecord) return existingRecord;
+
+    const merged = {};
+    const keys = uniqueValues([
+        ...Object.keys(existingRecord),
+        ...Object.keys(incomingRecord),
+    ]);
+
+    for (const key of keys) {
+        const existingValue = existingRecord[key];
+        const incomingValue = incomingRecord[key];
+
+        if (Array.isArray(existingValue) || Array.isArray(incomingValue)) {
+            const mergedArray = mergeArrayValues(existingValue, incomingValue);
+            if (mergedArray.length) merged[key] = mergedArray;
+            continue;
+        }
+
+        const selectedValue = chooseScalarValue(key, existingValue, incomingValue);
+        if (selectedValue !== undefined) merged[key] = selectedValue;
+    }
+
+    return compactObject(merged);
+}
+
+function extractHotelNameFromHtml(html) {
+    const metaTitleMatch = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)
+        || html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i);
+    const metaTitle = normalizeHotelName(metaTitleMatch?.[1]);
+    if (metaTitle) return metaTitle;
+
+    const jsonLdNameMatch = html.match(/"name":"([^"]+)"/i);
+    const jsonLdName = normalizeHotelName(jsonLdNameMatch?.[1]);
+    if (jsonLdName && !isPlaceholderHotelName(jsonLdName)) return jsonLdName;
+
+    const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
+    const pageTitle = normalizeHotelName(titleMatch?.[1]);
+    if (pageTitle) return pageTitle;
+
+    return undefined;
+}
+
+async function resolveHotelName({ propertyUrl, proxyConfiguration, userAgent }) {
+    const urlName = extractHotelNameFromUrl(propertyUrl);
+    if (urlName && !isPlaceholderHotelName(urlName)) return urlName;
+
+    try {
+        const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl() : undefined;
+        const response = await gotScraping({
+            url: propertyUrl,
+            headers: {
+                accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'accept-language': 'en-US,en;q=0.9',
+                'user-agent': userAgent,
+            },
+            proxyUrl,
+            retry: { limit: 0 },
+            timeout: { request: 60000 },
+        });
+
+        const resolvedName = extractHotelNameFromHtml(response.body);
+        if (resolvedName) return resolvedName;
+    } catch (error) {
+        log.warning('Hotel name resolution from property page failed', {
+            propertyUrl,
+            message: error.message,
+        });
+    }
+
+    return urlName;
 }
 
 function normalizeOverlayReview(overlayReview, metadata, enrichment = {}) {
@@ -852,7 +997,6 @@ async function main() {
     const propertyUrl = normalizedStartUrl
         ? buildCanonicalPropertyUrl(normalizedStartUrl, hotelId)
         : buildFallbackPropertyUrl(hotelId);
-    const hotelName = extractHotelNameFromUrl(propertyUrl) || extractHotelNameFromUrl(normalizedStartUrl);
     const scrapedAt = new Date().toISOString();
     const referer = `${propertyUrl}?pwaDialog=product-reviews`;
     const graphqlUrl = new URL('/graphql', propertyUrl).toString();
@@ -869,6 +1013,12 @@ async function main() {
             });
         }
     }
+
+    const hotelName = await resolveHotelName({
+        propertyUrl,
+        proxyConfiguration,
+        userAgent,
+    }) || extractHotelNameFromUrl(propertyUrl) || extractHotelNameFromUrl(normalizedStartUrl);
 
     log.info('Starting Expedia review extraction', {
         startUrl: normalizedStartUrl,
@@ -888,24 +1038,32 @@ async function main() {
         scrapedAt,
     };
 
-    const seenReviewIds = new Set();
     const propertyReviewIndex = new Map();
-    let saved = 0;
+    const orderedReviewIds = [];
+    const recordsByReviewId = new Map();
     let propertySummary;
     let firstPropertyReviews = [];
     let activePropertySortValue = REVIEW_SORT_OPTIONS[reviewSortKey]?.fallbackValue;
     let activeOverlaySortValue = activePropertySortValue;
 
-    const saveRecord = async (record) => {
-        if (!record || saved >= resultsWanted) return;
-        if (seenReviewIds.has(record.review_id)) return;
+    const collectRecord = (record) => {
+        if (!record) return;
 
-        seenReviewIds.add(record.review_id);
-        await Dataset.pushData(record);
-        saved += 1;
+        const existingRecord = recordsByReviewId.get(record.review_id);
+        if (!existingRecord && recordsByReviewId.size >= resultsWanted) return;
 
-        if (saved === resultsWanted || saved % 10 === 0) {
-            log.info(`Saved ${saved}/${resultsWanted} reviews`);
+        if (!existingRecord) {
+            orderedReviewIds.push(record.review_id);
+        }
+
+        const mergedRecord = mergeReviewRecords(existingRecord, record);
+        recordsByReviewId.set(record.review_id, mergedRecord);
+
+        if (!existingRecord) {
+            const collected = recordsByReviewId.size;
+            if (collected === resultsWanted || collected % 10 === 0) {
+                log.info(`Collected ${collected}/${resultsWanted} unique reviews`);
+            }
         }
     };
 
@@ -951,11 +1109,10 @@ async function main() {
             }
         }
 
-        // Save first property page immediately to minimize extra calls and reduce rate-limit failures.
+        // Collect the first property page immediately so later overlay duplicates inherit the richer fields.
         for (const review of propertyReviews) {
-            if (saved >= resultsWanted) break;
             const record = normalizePropertyReview(review, metadata);
-            await saveRecord(record);
+            collectRecord(record);
         }
 
         log.info('Loaded property review summary', {
@@ -970,7 +1127,7 @@ async function main() {
         });
     }
 
-    for (let pageIndex = 1; pageIndex <= maxPages && saved < resultsWanted; pageIndex++) {
+    for (let pageIndex = 1; pageIndex <= maxPages && recordsByReviewId.size < resultsWanted; pageIndex++) {
         let overlayData;
 
         try {
@@ -1011,9 +1168,8 @@ async function main() {
         if (!overlayReviews.length) break;
 
         for (const review of overlayReviews) {
-            if (saved >= resultsWanted) break;
             const record = normalizeOverlayReview(review, metadata, propertyReviewIndex.get(review.id));
-            await saveRecord(record);
+            collectRecord(record);
         }
 
         if (overlayReviews.length < OVERLAY_REVIEWS_PAGE_SIZE) {
@@ -1024,7 +1180,7 @@ async function main() {
     const maxPropertyPages = Math.max(1, maxPages);
     for (
         let startIndex = 0;
-        startIndex < maxPropertyPages * PROPERTY_REVIEWS_PAGE_SIZE && saved < resultsWanted;
+        startIndex < maxPropertyPages * PROPERTY_REVIEWS_PAGE_SIZE;
         startIndex += PROPERTY_REVIEWS_PAGE_SIZE
     ) {
         let propertyData = null;
@@ -1054,9 +1210,13 @@ async function main() {
         if (!propertyReviews.length) break;
 
         for (const review of propertyReviews) {
-            if (saved >= resultsWanted) break;
+            const enrichment = buildPropertyEnrichment(review);
+            if (enrichment?.review_id) {
+                propertyReviewIndex.set(enrichment.review_id, enrichment);
+            }
+
             const record = normalizePropertyReview(review, metadata);
-            await saveRecord(record);
+            collectRecord(record);
         }
 
         if (propertyReviews.length < PROPERTY_REVIEWS_PAGE_SIZE) {
@@ -1064,12 +1224,19 @@ async function main() {
         }
     }
 
-    if (saved === 0) {
+    const finalRecords = orderedReviewIds
+        .map((reviewId) => recordsByReviewId.get(reviewId))
+        .filter(Boolean)
+        .slice(0, resultsWanted);
+
+    if (!finalRecords.length) {
         throw new Error('No reviews extracted. Verify the startUrl or hotelId points to an Expedia hotel page with reviews. If you see 429/rate-limit warnings, enable residential proxy in proxyConfiguration and retry.');
     }
 
+    await Dataset.pushData(finalRecords);
+
     log.info('Finished successfully', {
-        saved,
+        saved: finalRecords.length,
         availableReviews: propertySummary?.totalCount?.raw,
         hotelId,
         sortValue: activePropertySortValue,
