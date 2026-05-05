@@ -22,6 +22,31 @@ const OVERLAY_REVIEWS_QUERY = {
     hash: 'f1b86f42982d43da0e9d6ff1b6714657a4277c0810f14e230b2e038a4c944ba2',
 };
 
+const REVIEW_SORT_OPTIONS = {
+    most_relevant: {
+        title: 'Most relevant',
+        expectedLabel: 'Most relevant',
+        fallbackValue: 'NEWEST_TO_OLDEST_BY_LANGUAGE',
+    },
+    most_recent: {
+        title: 'Most recent',
+        expectedLabel: 'Most recent',
+        fallbackValue: 'NEWEST_TO_OLDEST',
+    },
+    highest_rating: {
+        title: 'Highest rating',
+        expectedLabel: 'Highest guest rating',
+        fallbackValue: 'HIGHEST_TO_LOWEST_RATED',
+    },
+    lowest_rating: {
+        title: 'Lowest rating',
+        expectedLabel: 'Lowest guest rating',
+        fallbackValue: 'LOWEST_TO_HIGHEST_RATED',
+    },
+};
+
+const LEGACY_REVIEW_SORT_VALUE = 'NEWEST_TO_OLDEST_BY_RELEVANCY';
+
 const MONTH_INDEX = {
     jan: '01',
     feb: '02',
@@ -71,6 +96,74 @@ function cleanText(value) {
 
 function uniqueValues(values) {
     return [...new Set(values.filter(Boolean))];
+}
+
+function sleep(ms) {
+    return new Promise((resolve) => {
+        setTimeout(resolve, ms);
+    });
+}
+
+function normalizeReviewSortInput(value) {
+    const normalized = cleanText(value)?.toLowerCase().replace(/[\s-]+/g, '_');
+    return REVIEW_SORT_OPTIONS[normalized] ? normalized : undefined;
+}
+
+function extractSortByOptions(propertyData) {
+    const blocks = propertyData?.propertyInfo?.reviewInfo?.sortAndFilter?.sortAndFilter;
+    if (!Array.isArray(blocks)) return [];
+
+    const sortByBlock = blocks.find((entry) => cleanText(entry?.name)?.toLowerCase() === 'sortby');
+    const options = Array.isArray(sortByBlock?.options) ? sortByBlock.options : [];
+    return options
+        .map((entry) => ({
+            label: cleanText(entry?.label),
+            optionValue: cleanText(entry?.optionValue),
+            isSelected: Boolean(entry?.isSelected),
+        }))
+        .filter((entry) => entry.optionValue);
+}
+
+function resolveSortValueFromOptions(requestedSortKey, options) {
+    const requested = REVIEW_SORT_OPTIONS[requestedSortKey];
+    if (!requested) return undefined;
+
+    const expectedLabel = requested.expectedLabel.toLowerCase();
+    const exactMatch = options.find((entry) => entry.label?.toLowerCase() === expectedLabel)?.optionValue;
+    if (exactMatch) return exactMatch;
+
+    return requested.fallbackValue || LEGACY_REVIEW_SORT_VALUE;
+}
+
+function extractPropertyReviews(propertyData) {
+    const reviewInfo = propertyData?.propertyInfo?.reviewInfo;
+    if (!reviewInfo || typeof reviewInfo !== 'object') return [];
+
+    const candidates = [
+        reviewInfo.reviews,
+        reviewInfo.reviews?.content?.reviews,
+        reviewInfo.reviews?.details,
+    ];
+
+    for (const candidate of candidates) {
+        if (Array.isArray(candidate)) return candidate;
+    }
+
+    return [];
+}
+
+function extractOverlayReviews(overlayData) {
+    const candidates = [
+        overlayData?.productReviewDetails?.reviews?.details,
+        overlayData?.productReviewDetails?.reviews?.content?.reviews,
+        overlayData?.productReviewDetails?.details,
+    ];
+
+    for (const candidate of candidates) {
+        if (Array.isArray(candidate)) return candidate;
+    }
+
+    return [];
 }
 
 function normalizeSentimentLabel(value) {
@@ -246,6 +339,12 @@ function formatDateIso(date) {
 }
 
 function normalizePublishedDate(text) {
+    if (typeof text === 'number' && Number.isFinite(text)) {
+        const asMillis = text > 10_000_000_000 ? text : text * 1000;
+        const parsedNumeric = new Date(asMillis);
+        if (!Number.isNaN(parsedNumeric.getTime())) return formatDateIso(parsedNumeric);
+    }
+
     const cleaned = cleanText(text);
     if (!cleaned) return undefined;
 
@@ -281,6 +380,21 @@ function parseRating(value) {
     return Number.isFinite(rating) ? rating : undefined;
 }
 
+function extractTravelerIdentity(value) {
+    const cleaned = cleanText(value);
+    if (!cleaned) return {};
+
+    const parts = cleaned.split(',').map((part) => cleanText(part)).filter(Boolean);
+    if (parts.length >= 2) {
+        return {
+            traveler_name: parts[0],
+            traveler_location: parts.slice(1).join(', '),
+        };
+    }
+
+    return { traveler_name: cleaned };
+}
+
 function buildContext(duaid) {
     return {
         siteId: 1,
@@ -301,7 +415,15 @@ function buildEgPlatformUrl(propertyId) {
     return `eg:///product_details?productId=${propertyId}&productLine=PRODUCT_LINE_LODGING`;
 }
 
-function buildPropertyReviewsPayload(propertyId, context, startIndex, size) {
+function buildPropertyReviewsPayload(propertyId, context, startIndex, size, sortBy) {
+    const selections = [
+        { id: 'popularMention', value: '' },
+        { id: 'egPlatformUrl', value: buildEgPlatformUrl(propertyId) },
+    ];
+    if (sortBy) {
+        selections.unshift({ id: 'sortBy', value: sortBy });
+    }
+
     return {
         operationName: PROPERTY_REVIEWS_QUERY.operationName,
         variables: {
@@ -326,11 +448,7 @@ function buildPropertyReviewsPayload(propertyId, context, startIndex, size) {
                         { id: 'startIndex', value: startIndex },
                         { id: 'size', value: size },
                     ],
-                    selections: [
-                        { id: 'sortBy', value: 'NEWEST_TO_OLDEST_BY_RELEVANCY' },
-                        { id: 'popularMention', value: '' },
-                        { id: 'egPlatformUrl', value: buildEgPlatformUrl(propertyId) },
-                    ],
+                    selections,
                 },
             },
         },
@@ -343,7 +461,16 @@ function buildPropertyReviewsPayload(propertyId, context, startIndex, size) {
     };
 }
 
-function buildOverlayReviewsPayload(propertyId, context, pageIndex, size) {
+function buildOverlayReviewsPayload(propertyId, context, pageIndex, size, sortBy) {
+    const selections = [
+        { id: 'egPlatformUrl', value: buildEgPlatformUrl(propertyId) },
+        { id: 'searchTerm', value: '' },
+        { id: 'travelerType', value: '' },
+    ];
+    if (sortBy) {
+        selections.splice(1, 0, { id: 'sortBy', value: sortBy });
+    }
+
     return {
         operationName: OVERLAY_REVIEWS_QUERY.operationName,
         variables: {
@@ -362,12 +489,7 @@ function buildOverlayReviewsPayload(propertyId, context, pageIndex, size) {
                                 { id: 'pageIndex', value: pageIndex },
                                 { id: 'size', value: size },
                             ],
-                            selections: [
-                                { id: 'egPlatformUrl', value: buildEgPlatformUrl(propertyId) },
-                                { id: 'sortBy', value: '' },
-                                { id: 'searchTerm', value: '' },
-                                { id: 'travelerType', value: '' },
-                            ],
+                            selections,
                         },
                     },
                 },
@@ -386,9 +508,10 @@ function buildOverlayReviewsPayload(propertyId, context, pageIndex, size) {
 async function callGraphQL({ graphqlUrl, referer, payload, proxyConfiguration, userAgent }) {
     let lastError;
 
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    for (let attempt = 1; attempt <= 4; attempt++) {
         try {
             const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl() : undefined;
+            const attemptUserAgent = attempt > 1 ? randomUserAgent() : userAgent;
 
             const response = await gotScraping({
                 url: graphqlUrl,
@@ -400,7 +523,7 @@ async function callGraphQL({ graphqlUrl, referer, payload, proxyConfiguration, u
                     'content-type': 'application/json',
                     origin: new URL(graphqlUrl).origin,
                     referer,
-                    'user-agent': userAgent,
+                    'user-agent': attemptUserAgent,
                 },
                 json: [payload],
                 responseType: 'json',
@@ -422,6 +545,14 @@ async function callGraphQL({ graphqlUrl, referer, payload, proxyConfiguration, u
                 throw new Error('Unexpected GraphQL response shape');
             }
 
+            const apiCode = Number(result.code);
+            if (Number.isFinite(apiCode) && apiCode >= 400) {
+                const reason = cleanText(result.message || result.error) || 'GraphQL request rejected';
+                const apiError = new Error(`${reason} (code ${apiCode})`);
+                apiError.statusCode = apiCode;
+                throw apiError;
+            }
+
             if (Array.isArray(result.errors) && result.errors.length) {
                 throw new Error(result.errors.map((entry) => entry.message).filter(Boolean).join('; '));
             }
@@ -433,7 +564,7 @@ async function callGraphQL({ graphqlUrl, referer, payload, proxyConfiguration, u
             return result.data;
         } catch (error) {
             lastError = error;
-            const statusCode = error.response?.statusCode;
+            const statusCode = error.response?.statusCode || error.statusCode;
             const details = {
                 operationName: payload.operationName,
                 attempt,
@@ -441,8 +572,11 @@ async function callGraphQL({ graphqlUrl, referer, payload, proxyConfiguration, u
                 message: error.message,
             };
 
-            if (attempt < 3) {
+            if (attempt < 4) {
                 log.debug('GraphQL request failed, retrying', details);
+                const baseDelayMs = statusCode === 429 ? 3000 : 1200;
+                const delayMs = Math.min(15000, baseDelayMs * attempt);
+                await sleep(delayMs);
             } else {
                 log.warning('GraphQL request failed', details);
             }
@@ -546,6 +680,8 @@ function extractLanguage(overlayReview, enrichment) {
         overlayReview?.translationInfo?.sourceLocale
         || overlayReview?.translationInfo?.originalLocale
         || overlayReview?.translationInfo?.locale
+        || overlayReview?.review?.locale
+        || overlayReview?.review?.translationInfo?.sourceLocale
         || enrichment?.language,
     );
 }
@@ -565,16 +701,32 @@ function buildPropertyEnrichment(propertyReview) {
 
     const stayText = cleanText(footerMessages[0]?.text?.text);
     const managementResponse = extractManagementResponse(propertyReview);
+    const travelerIdentity = extractTravelerIdentity(
+        propertyReview?.reviewAuthorAttribution?.text
+        || propertyReview?.reviewer?.name
+        || propertyReview?.author?.name,
+    );
 
     return compactObject({
         review_id: cleanText(propertyReview?.id),
         rating: parseRating(propertyReview?.reviewScoreWithDescription?.value),
         title: cleanText(propertyReview?.title),
         review_text: cleanText(propertyReview?.text),
-        published_date: normalizePublishedDate(propertyReview?.submissionTimeLocalized),
-        stay_date: normalizeStayDate(stayText),
-        traveler_name: cleanText(propertyReview?.reviewAuthorAttribution?.text),
-        language: cleanText(propertyReview?.locale),
+        published_date: normalizePublishedDate(
+            propertyReview?.submissionTimeLocalized
+            || propertyReview?.submissionTime?.localizedDate
+            || propertyReview?.submissionTime?.formattedDate
+            || propertyReview?.submissionTime?.longDateFormat
+            || propertyReview?.submissionTime?.raw,
+        ),
+        stay_date: normalizeStayDate(stayText || propertyReview?.stayDuration),
+        traveler_name: travelerIdentity.traveler_name,
+        traveler_location: travelerIdentity.traveler_location,
+        language: cleanText(
+            propertyReview?.locale
+            || propertyReview?.language
+            || propertyReview?.translationInfo?.sourceLocale,
+        ),
         helpful_votes: extractHelpfulVotes(propertyReview),
         review_sentiments: extractSentiments(propertyReview),
         guest_photos: collectPhotoUrls(propertyReview),
@@ -590,11 +742,12 @@ function normalizeOverlayReview(overlayReview, metadata, enrichment = {}) {
 
     const managementResponse = extractManagementResponse(overlayReview, enrichment);
     const reviewPhotos = collectPhotoUrls(overlayReview?.review, overlayReview, enrichment);
-    const travelerName = cleanText(
+    const travelerNameRaw = cleanText(
         overlayReview?.summary?.secondary
         || overlayReview?.seoStructuredData?.content
         || enrichment?.traveler_name,
     );
+    const travelerIdentity = extractTravelerIdentity(travelerNameRaw);
 
     const record = compactObject({
         hotel_id: metadata.hotelId,
@@ -606,8 +759,8 @@ function normalizeOverlayReview(overlayReview, metadata, enrichment = {}) {
         published_date: extractPublishedDate(supportingMessages, enrichment?.published_date),
         stay_date: normalizeStayDate(overlayReview?.tripSummary?.text) || enrichment?.stay_date,
         traveler_type: extractTravelerType(supportingMessages),
-        traveler_name: travelerName,
-        traveler_location: enrichment?.traveler_location,
+        traveler_name: travelerIdentity.traveler_name || enrichment?.traveler_name,
+        traveler_location: travelerIdentity.traveler_location || enrichment?.traveler_location,
         language: extractLanguage(overlayReview, enrichment),
         helpful_votes: enrichment?.helpful_votes,
         review_sentiments: uniqueValues([
@@ -671,11 +824,14 @@ async function main() {
         hotelId: hotelIdInput,
         results_wanted: resultsWantedRaw = 20,
         max_pages: maxPagesRaw = 8,
+        review_sort: reviewSortRaw,
         proxyConfiguration: proxyInput,
     } = input;
 
     const resultsWanted = Number.isFinite(+resultsWantedRaw) ? Math.max(1, Math.min(500, +resultsWantedRaw)) : 20;
     const maxPages = Number.isFinite(+maxPagesRaw) ? Math.max(1, Math.min(50, +maxPagesRaw)) : 8;
+    const reviewSortKey = normalizeReviewSortInput(reviewSortRaw);
+    const reviewSortTitle = REVIEW_SORT_OPTIONS[reviewSortKey]?.title || 'Expedia default (no forced sort)';
 
     const normalizedStartUrl = normalizeUrlInput(startUrl);
     const hotelIdFromInput = normalizeHotelIdInput(hotelIdInput);
@@ -720,6 +876,7 @@ async function main() {
         hotelId,
         resultsWanted,
         maxPages,
+        reviewSort: reviewSortTitle,
         usingProxy: Boolean(proxyConfiguration),
     });
 
@@ -736,6 +893,8 @@ async function main() {
     let saved = 0;
     let propertySummary;
     let firstPropertyReviews = [];
+    let activePropertySortValue = REVIEW_SORT_OPTIONS[reviewSortKey]?.fallbackValue;
+    let activeOverlaySortValue = activePropertySortValue;
 
     const saveRecord = async (record) => {
         if (!record || saved >= resultsWanted) return;
@@ -751,16 +910,38 @@ async function main() {
     };
 
     try {
-        const propertyData = await callGraphQL({
+        let propertyData = await callGraphQL({
             graphqlUrl,
             referer: propertyUrl,
-            payload: buildPropertyReviewsPayload(hotelId, context, 0, PROPERTY_REVIEWS_PAGE_SIZE),
+            payload: buildPropertyReviewsPayload(hotelId, context, 0, PROPERTY_REVIEWS_PAGE_SIZE, activePropertySortValue),
             proxyConfiguration,
             userAgent,
         });
 
+        const sortOptions = extractSortByOptions(propertyData);
+        if (reviewSortKey && sortOptions.length) {
+            const resolvedSortValue = resolveSortValueFromOptions(reviewSortKey, sortOptions);
+            activeOverlaySortValue = resolvedSortValue || activeOverlaySortValue;
+
+            if (resolvedSortValue && resolvedSortValue !== activePropertySortValue) {
+                log.info('Adjusted review sort to Expedia-provided option', {
+                    requestedSort: reviewSortTitle,
+                    sortValue: resolvedSortValue,
+                });
+                activePropertySortValue = resolvedSortValue;
+
+                propertyData = await callGraphQL({
+                    graphqlUrl,
+                    referer: propertyUrl,
+                    payload: buildPropertyReviewsPayload(hotelId, context, 0, PROPERTY_REVIEWS_PAGE_SIZE, activePropertySortValue),
+                    proxyConfiguration,
+                    userAgent,
+                });
+            }
+        }
+
         propertySummary = propertyData?.propertyInfo?.reviewInfo?.summary;
-        const propertyReviews = propertyData?.propertyInfo?.reviewInfo?.reviews || [];
+        const propertyReviews = extractPropertyReviews(propertyData);
         firstPropertyReviews = propertyReviews;
 
         for (const review of propertyReviews) {
@@ -770,9 +951,18 @@ async function main() {
             }
         }
 
+        // Save first property page immediately to minimize extra calls and reduce rate-limit failures.
+        for (const review of propertyReviews) {
+            if (saved >= resultsWanted) break;
+            const record = normalizePropertyReview(review, metadata);
+            await saveRecord(record);
+        }
+
         log.info('Loaded property review summary', {
             totalReviews: propertySummary?.totalCount?.raw,
             averageRating: propertySummary?.averageOverallRatingValue?.formatted,
+            firstBatchCount: propertyReviews.length,
+            sortValue: activePropertySortValue,
         });
     } catch (error) {
         log.warning('PropertyReviewsQuery failed, overlay pagination will continue without summary enrichment', {
@@ -787,7 +977,7 @@ async function main() {
             overlayData = await callGraphQL({
                 graphqlUrl,
                 referer,
-                payload: buildOverlayReviewsPayload(hotelId, context, pageIndex, OVERLAY_REVIEWS_PAGE_SIZE),
+                payload: buildOverlayReviewsPayload(hotelId, context, pageIndex, OVERLAY_REVIEWS_PAGE_SIZE, activeOverlaySortValue),
                 proxyConfiguration,
                 userAgent,
             });
@@ -799,7 +989,25 @@ async function main() {
             break;
         }
 
-        const overlayReviews = overlayData?.productReviewDetails?.reviews?.details || [];
+        let overlayReviews = extractOverlayReviews(overlayData);
+        if (!overlayReviews.length && pageIndex === 1) {
+            try {
+                const zeroBasedOverlay = await callGraphQL({
+                    graphqlUrl,
+                    referer,
+                    payload: buildOverlayReviewsPayload(hotelId, context, 0, OVERLAY_REVIEWS_PAGE_SIZE, activeOverlaySortValue),
+                    proxyConfiguration,
+                    userAgent,
+                });
+                overlayReviews = extractOverlayReviews(zeroBasedOverlay);
+                if (overlayReviews.length) {
+                    log.info('Overlay page index auto-healed from 1-based to 0-based pagination');
+                }
+            } catch {
+                // Ignore and keep property fallback path.
+            }
+        }
+
         if (!overlayReviews.length) break;
 
         for (const review of overlayReviews) {
@@ -813,24 +1021,35 @@ async function main() {
         }
     }
 
+    const maxPropertyPages = Math.max(1, maxPages);
     for (
         let startIndex = 0;
-        startIndex < maxPages * PROPERTY_REVIEWS_PAGE_SIZE && saved < resultsWanted;
+        startIndex < maxPropertyPages * PROPERTY_REVIEWS_PAGE_SIZE && saved < resultsWanted;
         startIndex += PROPERTY_REVIEWS_PAGE_SIZE
     ) {
-        const propertyData = startIndex === 0 && firstPropertyReviews.length
-            ? null
-            : await callGraphQL({
-                graphqlUrl,
-                referer: propertyUrl,
-                payload: buildPropertyReviewsPayload(hotelId, context, startIndex, PROPERTY_REVIEWS_PAGE_SIZE),
-                proxyConfiguration,
-                userAgent,
-            });
+        let propertyData = null;
+        if (!(startIndex === 0 && firstPropertyReviews.length)) {
+            try {
+                propertyData = await callGraphQL({
+                    graphqlUrl,
+                    referer: propertyUrl,
+                    payload: buildPropertyReviewsPayload(hotelId, context, startIndex, PROPERTY_REVIEWS_PAGE_SIZE, activePropertySortValue),
+                    proxyConfiguration,
+                    userAgent,
+                });
+            } catch (error) {
+                log.warning('Property review pagination failed', {
+                    startIndex,
+                    sortValue: activePropertySortValue,
+                    message: error.message,
+                });
+                break;
+            }
+        }
 
         const propertyReviews = startIndex === 0 && firstPropertyReviews.length
             ? firstPropertyReviews
-            : propertyData?.propertyInfo?.reviewInfo?.reviews || [];
+            : extractPropertyReviews(propertyData);
 
         if (!propertyReviews.length) break;
 
@@ -846,13 +1065,14 @@ async function main() {
     }
 
     if (saved === 0) {
-        throw new Error('No reviews extracted. Verify the startUrl or hotelId points to an Expedia hotel page with reviews, and use residential proxies if the property blocks repeated requests.');
+        throw new Error('No reviews extracted. Verify the startUrl or hotelId points to an Expedia hotel page with reviews. If you see 429/rate-limit warnings, enable residential proxy in proxyConfiguration and retry.');
     }
 
     log.info('Finished successfully', {
         saved,
         availableReviews: propertySummary?.totalCount?.raw,
         hotelId,
+        sortValue: activePropertySortValue,
     });
 }
 

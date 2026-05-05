@@ -26,3 +26,12 @@
 
 ## Final Decision
 Use browser-assisted API interception with Playwright Firefox to access Expedia's GraphQL review payloads, then normalize and save only non-empty fields to dataset records.
+
+## Review Sort Options (Discovered May 5, 2026)
+- Source: `PropertyReviewsQuery` → `propertyInfo.reviewInfo.sortAndFilter.sortAndFilter[name=sortBy].options`
+- Label: `Most relevant` → option value: `NEWEST_TO_OLDEST_BY_LANGUAGE`
+- Label: `Most recent` → option value: `NEWEST_TO_OLDEST`
+- Label: `Highest guest rating` → option value: `HIGHEST_TO_LOWEST_RATED`
+- Label: `Lowest guest rating` → option value: `LOWEST_TO_HIGHEST_RATED`
+
+The actor now maps input `review_sort` to these API values and auto-resolves from live `sortAndFilter` options if Expedia changes option values.
