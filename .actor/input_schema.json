@@ -56,15 +56,6 @@
         "Highest rating",
         "Lowest rating"
       ]
-    },
-    "proxyConfiguration": {
-      "title": "Proxy configuration",
-      "type": "object",
-      "description": "Residential proxy is strongly recommended for reliable extraction.",
-      "editor": "proxy",
-      "default": {
-        "useApifyProxy": false
-      }
     }
   },
   "required": [],
