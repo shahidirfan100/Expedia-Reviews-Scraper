@@ -547,7 +547,7 @@ function buildOverlayReviewsPayload(propertyId, context, pageIndex, size, sortBy
 async function callGraphQL({ graphqlUrl, referer, payload, proxyConfiguration, userAgent }) {
     let lastError;
 
-    for (let attempt = 1; attempt <= 4; attempt++) {
+    for (let attempt = 1; attempt <= 6; attempt++) {
         try {
             const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl() : undefined;
             const attemptUserAgent = attempt > 1 ? randomUserAgent() : userAgent;
@@ -611,13 +611,14 @@ async function callGraphQL({ graphqlUrl, referer, payload, proxyConfiguration, u
                 message: error.message,
             };
 
-            if (attempt < 4) {
+            if (attempt < 6) {
                 log.debug('GraphQL request failed, retrying', details);
-                const baseDelayMs = statusCode === 429 ? 3000 : 1200;
-                const delayMs = Math.min(15000, baseDelayMs * attempt);
+                const baseDelayMs = statusCode === 429 ? 4500 : 1500;
+                const jitterMs = Math.floor(Math.random() * 500);
+                const delayMs = Math.min(30000, baseDelayMs * attempt + jitterMs);
                 await sleep(delayMs);
             } else {
-                log.warning('GraphQL request failed', details);
+                log.error('GraphQL request failed after retries', details);
             }
         }
     }
@@ -1041,10 +1042,24 @@ async function main() {
     const propertyReviewIndex = new Map();
     const orderedReviewIds = [];
     const recordsByReviewId = new Map();
-    let propertySummary;
+    const pendingBatch = [];
+    let totalPushed = 0;
     let firstPropertyReviews = [];
     let activePropertySortValue = REVIEW_SORT_OPTIONS[reviewSortKey]?.fallbackValue;
     let activeOverlaySortValue = activePropertySortValue;
+
+    const flushPendingBatch = async (source) => {
+        if (!pendingBatch.length) return;
+
+        const batch = pendingBatch.splice(0, pendingBatch.length);
+        await Dataset.pushData(batch);
+        totalPushed += batch.length;
+        log.info('Pushed review batch', {
+            source,
+            batchSize: batch.length,
+            totalPushed,
+        });
+    };
 
     const collectRecord = (record) => {
         if (!record) return;
@@ -1058,6 +1073,7 @@ async function main() {
 
         const mergedRecord = mergeReviewRecords(existingRecord, record);
         recordsByReviewId.set(record.review_id, mergedRecord);
+        if (!existingRecord && mergedRecord) pendingBatch.push(mergedRecord);
 
         if (!existingRecord) {
             const collected = recordsByReviewId.size;
@@ -1067,65 +1083,60 @@ async function main() {
         }
     };
 
-    try {
-        let propertyData = await callGraphQL({
-            graphqlUrl,
-            referer: propertyUrl,
-            payload: buildPropertyReviewsPayload(hotelId, context, 0, PROPERTY_REVIEWS_PAGE_SIZE, activePropertySortValue),
-            proxyConfiguration,
-            userAgent,
-        });
+    let propertyData = await callGraphQL({
+        graphqlUrl,
+        referer: propertyUrl,
+        payload: buildPropertyReviewsPayload(hotelId, context, 0, PROPERTY_REVIEWS_PAGE_SIZE, activePropertySortValue),
+        proxyConfiguration,
+        userAgent,
+    });
 
-        const sortOptions = extractSortByOptions(propertyData);
-        if (reviewSortKey && sortOptions.length) {
-            const resolvedSortValue = resolveSortValueFromOptions(reviewSortKey, sortOptions);
-            activeOverlaySortValue = resolvedSortValue || activeOverlaySortValue;
+    const sortOptions = extractSortByOptions(propertyData);
+    if (reviewSortKey && sortOptions.length) {
+        const resolvedSortValue = resolveSortValueFromOptions(reviewSortKey, sortOptions);
+        activeOverlaySortValue = resolvedSortValue || activeOverlaySortValue;
 
-            if (resolvedSortValue && resolvedSortValue !== activePropertySortValue) {
-                log.info('Adjusted review sort to Expedia-provided option', {
-                    requestedSort: reviewSortTitle,
-                    sortValue: resolvedSortValue,
-                });
-                activePropertySortValue = resolvedSortValue;
+        if (resolvedSortValue && resolvedSortValue !== activePropertySortValue) {
+            log.info('Adjusted review sort to Expedia-provided option', {
+                requestedSort: reviewSortTitle,
+                sortValue: resolvedSortValue,
+            });
+            activePropertySortValue = resolvedSortValue;
 
-                propertyData = await callGraphQL({
-                    graphqlUrl,
-                    referer: propertyUrl,
-                    payload: buildPropertyReviewsPayload(hotelId, context, 0, PROPERTY_REVIEWS_PAGE_SIZE, activePropertySortValue),
-                    proxyConfiguration,
-                    userAgent,
-                });
-            }
+            propertyData = await callGraphQL({
+                graphqlUrl,
+                referer: propertyUrl,
+                payload: buildPropertyReviewsPayload(hotelId, context, 0, PROPERTY_REVIEWS_PAGE_SIZE, activePropertySortValue),
+                proxyConfiguration,
+                userAgent,
+            });
         }
-
-        propertySummary = propertyData?.propertyInfo?.reviewInfo?.summary;
-        const propertyReviews = extractPropertyReviews(propertyData);
-        firstPropertyReviews = propertyReviews;
-
-        for (const review of propertyReviews) {
-            const enrichment = buildPropertyEnrichment(review);
-            if (enrichment?.review_id) {
-                propertyReviewIndex.set(enrichment.review_id, enrichment);
-            }
-        }
-
-        // Collect the first property page immediately so later overlay duplicates inherit the richer fields.
-        for (const review of propertyReviews) {
-            const record = normalizePropertyReview(review, metadata);
-            collectRecord(record);
-        }
-
-        log.info('Loaded property review summary', {
-            totalReviews: propertySummary?.totalCount?.raw,
-            averageRating: propertySummary?.averageOverallRatingValue?.formatted,
-            firstBatchCount: propertyReviews.length,
-            sortValue: activePropertySortValue,
-        });
-    } catch (error) {
-        log.warning('PropertyReviewsQuery failed, overlay pagination will continue without summary enrichment', {
-            message: error.message,
-        });
     }
+
+    const propertySummary = propertyData?.propertyInfo?.reviewInfo?.summary;
+    const propertyReviews = extractPropertyReviews(propertyData);
+    firstPropertyReviews = propertyReviews;
+
+    for (const review of propertyReviews) {
+        const enrichment = buildPropertyEnrichment(review);
+        if (enrichment?.review_id) {
+            propertyReviewIndex.set(enrichment.review_id, enrichment);
+        }
+    }
+
+    // Collect the first property page immediately so later overlay duplicates inherit the richer fields.
+    for (const review of propertyReviews) {
+        const record = normalizePropertyReview(review, metadata);
+        collectRecord(record);
+    }
+    await flushPendingBatch('property_page_0');
+
+    log.info('Loaded property review summary', {
+        totalReviews: propertySummary?.totalCount?.raw,
+        averageRating: propertySummary?.averageOverallRatingValue?.formatted,
+        firstBatchCount: propertyReviews.length,
+        sortValue: activePropertySortValue,
+    });
 
     for (let pageIndex = 1; pageIndex <= maxPages && recordsByReviewId.size < resultsWanted; pageIndex++) {
         let overlayData;
@@ -1139,11 +1150,7 @@ async function main() {
                 userAgent,
             });
         } catch (error) {
-            log.warning('Overlay review pagination failed, continuing with property review fallback only', {
-                pageIndex,
-                message: error.message,
-            });
-            break;
+            throw new Error(`Overlay review pagination failed at page ${pageIndex}: ${error.message}`);
         }
 
         let overlayReviews = extractOverlayReviews(overlayData);
@@ -1171,6 +1178,7 @@ async function main() {
             const record = normalizeOverlayReview(review, metadata, propertyReviewIndex.get(review.id));
             collectRecord(record);
         }
+        await flushPendingBatch(`overlay_page_${pageIndex}`);
 
         if (overlayReviews.length < OVERLAY_REVIEWS_PAGE_SIZE) {
             break;
@@ -1180,13 +1188,13 @@ async function main() {
     const maxPropertyPages = Math.max(1, maxPages);
     for (
         let startIndex = 0;
-        startIndex < maxPropertyPages * PROPERTY_REVIEWS_PAGE_SIZE;
+        startIndex < maxPropertyPages * PROPERTY_REVIEWS_PAGE_SIZE && recordsByReviewId.size < resultsWanted;
         startIndex += PROPERTY_REVIEWS_PAGE_SIZE
     ) {
-        let propertyData = null;
+        let pagedPropertyData = null;
         if (!(startIndex === 0 && firstPropertyReviews.length)) {
             try {
-                propertyData = await callGraphQL({
+                pagedPropertyData = await callGraphQL({
                     graphqlUrl,
                     referer: propertyUrl,
                     payload: buildPropertyReviewsPayload(hotelId, context, startIndex, PROPERTY_REVIEWS_PAGE_SIZE, activePropertySortValue),
@@ -1194,22 +1202,17 @@ async function main() {
                     userAgent,
                 });
             } catch (error) {
-                log.warning('Property review pagination failed', {
-                    startIndex,
-                    sortValue: activePropertySortValue,
-                    message: error.message,
-                });
-                break;
+                throw new Error(`Property review pagination failed at startIndex ${startIndex} (sort ${activePropertySortValue || 'default'}): ${error.message}`);
             }
         }
 
-        const propertyReviews = startIndex === 0 && firstPropertyReviews.length
+        const pagedPropertyReviews = startIndex === 0 && firstPropertyReviews.length
             ? firstPropertyReviews
-            : extractPropertyReviews(propertyData);
+            : extractPropertyReviews(pagedPropertyData);
 
-        if (!propertyReviews.length) break;
+        if (!pagedPropertyReviews.length) break;
 
-        for (const review of propertyReviews) {
+        for (const review of pagedPropertyReviews) {
             const enrichment = buildPropertyEnrichment(review);
             if (enrichment?.review_id) {
                 propertyReviewIndex.set(enrichment.review_id, enrichment);
@@ -1218,8 +1221,9 @@ async function main() {
             const record = normalizePropertyReview(review, metadata);
             collectRecord(record);
         }
+        await flushPendingBatch(`property_start_${startIndex}`);
 
-        if (propertyReviews.length < PROPERTY_REVIEWS_PAGE_SIZE) {
+        if (pagedPropertyReviews.length < PROPERTY_REVIEWS_PAGE_SIZE) {
             break;
         }
     }
@@ -1233,10 +1237,11 @@ async function main() {
         throw new Error('No reviews extracted. Verify the startUrl or hotelId points to an Expedia hotel page with reviews. If you see 429/rate-limit warnings, enable residential proxy in proxyConfiguration and retry.');
     }
 
-    await Dataset.pushData(finalRecords);
+    await flushPendingBatch('final');
 
     log.info('Finished successfully', {
         saved: finalRecords.length,
+        pushed: totalPushed,
         availableReviews: propertySummary?.totalCount?.raw,
         hotelId,
         sortValue: activePropertySortValue,
