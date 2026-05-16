@@ -9,8 +9,12 @@ const USER_AGENTS = [
     'Mozilla/5.0 (X11; Linux x86_64; rv:147.0) Gecko/20100101 Firefox/147.0',
 ];
 
-const PROPERTY_REVIEWS_PAGE_SIZE = 25;
-const OVERLAY_REVIEWS_PAGE_SIZE = 10;
+const PROPERTY_REVIEWS_MIN_PAGE_SIZE = 25;
+const OVERLAY_REVIEWS_MIN_PAGE_SIZE = 10;
+const PROPERTY_REVIEWS_MAX_PAGE_SIZE = 200;
+const OVERLAY_REVIEWS_MAX_PAGE_SIZE = 100;
+const RETRY_MIN_PROPERTY_PAGE_SIZE = 5;
+const RETRY_MIN_OVERLAY_PAGE_SIZE = 5;
 
 const PROPERTY_REVIEWS_QUERY = {
     operationName: 'PropertyReviewsQuery',
@@ -544,10 +548,56 @@ function buildOverlayReviewsPayload(propertyId, context, pageIndex, size, sortBy
     };
 }
 
+async function callGraphQLWithSizeFallback({
+    graphqlUrl,
+    referer,
+    payloadBuilder,
+    proxyConfiguration,
+    userAgent,
+    requestedSize,
+    minimumSize,
+    operationLabel,
+}) {
+    const sizeSequence = uniqueValues([
+        Math.max(minimumSize, requestedSize),
+        Math.max(minimumSize, Math.ceil(requestedSize / 2)),
+        minimumSize,
+    ]);
+
+    let lastError;
+    for (const size of sizeSequence) {
+        try {
+            const data = await callGraphQL({
+                graphqlUrl,
+                referer,
+                payload: payloadBuilder(size),
+                proxyConfiguration,
+                userAgent,
+            });
+
+            return { data, usedSize: size };
+        } catch (error) {
+            lastError = error;
+            const statusCode = error.response?.statusCode || error.statusCode;
+            if (statusCode !== 429 || size === minimumSize) {
+                throw error;
+            }
+
+            log.warning(`${operationLabel} hit rate limit, retrying with smaller batch size`, {
+                statusCode,
+                previousSize: size,
+                nextSize: sizeSequence.find((candidate) => candidate < size) || minimumSize,
+            });
+        }
+    }
+
+    throw lastError;
+}
+
 async function callGraphQL({ graphqlUrl, referer, payload, proxyConfiguration, userAgent }) {
     let lastError;
 
-    for (let attempt = 1; attempt <= 6; attempt++) {
+    for (let attempt = 1; attempt <= 5; attempt++) {
         try {
             const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl() : undefined;
             const attemptUserAgent = attempt > 1 ? randomUserAgent() : userAgent;
@@ -611,11 +661,11 @@ async function callGraphQL({ graphqlUrl, referer, payload, proxyConfiguration, u
                 message: error.message,
             };
 
-            if (attempt < 6) {
+            if (attempt < 5) {
                 log.debug('GraphQL request failed, retrying', details);
-                const baseDelayMs = statusCode === 429 ? 4500 : 1500;
-                const jitterMs = Math.floor(Math.random() * 500);
-                const delayMs = Math.min(30000, baseDelayMs * attempt + jitterMs);
+                const baseDelayMs = statusCode === 429 ? 1500 : 600;
+                const jitterMs = Math.floor(Math.random() * 250);
+                const delayMs = Math.min(9000, baseDelayMs * attempt + jitterMs);
                 await sleep(delayMs);
             } else {
                 log.error('GraphQL request failed after retries', details);
@@ -978,6 +1028,8 @@ async function main() {
     const maxPages = Number.isFinite(+maxPagesRaw) ? Math.max(1, Math.min(50, +maxPagesRaw)) : 8;
     const reviewSortKey = normalizeReviewSortInput(reviewSortRaw);
     const reviewSortTitle = REVIEW_SORT_OPTIONS[reviewSortKey]?.title || 'Expedia default (no forced sort)';
+    let propertyPageSize = Math.max(PROPERTY_REVIEWS_MIN_PAGE_SIZE, Math.min(PROPERTY_REVIEWS_MAX_PAGE_SIZE, resultsWanted));
+    let overlayPageSize = Math.max(OVERLAY_REVIEWS_MIN_PAGE_SIZE, Math.min(OVERLAY_REVIEWS_MAX_PAGE_SIZE, resultsWanted));
 
     const normalizedStartUrl = normalizeUrlInput(startUrl);
     const hotelIdFromInput = normalizeHotelIdInput(hotelIdInput);
@@ -1027,6 +1079,8 @@ async function main() {
         hotelId,
         resultsWanted,
         maxPages,
+        propertyPageSize,
+        overlayPageSize,
         reviewSort: reviewSortTitle,
         usingProxy: Boolean(proxyConfiguration),
     });
@@ -1083,13 +1137,18 @@ async function main() {
         }
     };
 
-    let propertyData = await callGraphQL({
+    const firstPropertyCall = await callGraphQLWithSizeFallback({
         graphqlUrl,
         referer: propertyUrl,
-        payload: buildPropertyReviewsPayload(hotelId, context, 0, PROPERTY_REVIEWS_PAGE_SIZE, activePropertySortValue),
+        payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, context, 0, size, activePropertySortValue),
         proxyConfiguration,
         userAgent,
+        requestedSize: propertyPageSize,
+        minimumSize: RETRY_MIN_PROPERTY_PAGE_SIZE,
+        operationLabel: 'PropertyReviewsQuery page 0',
     });
+    let propertyData = firstPropertyCall.data;
+    propertyPageSize = firstPropertyCall.usedSize;
 
     const sortOptions = extractSortByOptions(propertyData);
     if (reviewSortKey && sortOptions.length) {
@@ -1103,19 +1162,37 @@ async function main() {
             });
             activePropertySortValue = resolvedSortValue;
 
-            propertyData = await callGraphQL({
+            const sortedPropertyCall = await callGraphQLWithSizeFallback({
                 graphqlUrl,
                 referer: propertyUrl,
-                payload: buildPropertyReviewsPayload(hotelId, context, 0, PROPERTY_REVIEWS_PAGE_SIZE, activePropertySortValue),
+                payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, context, 0, size, activePropertySortValue),
                 proxyConfiguration,
                 userAgent,
+                requestedSize: propertyPageSize,
+                minimumSize: RETRY_MIN_PROPERTY_PAGE_SIZE,
+                operationLabel: 'PropertyReviewsQuery sorted page 0',
             });
+            propertyData = sortedPropertyCall.data;
+            propertyPageSize = sortedPropertyCall.usedSize;
         }
     }
 
     const propertySummary = propertyData?.propertyInfo?.reviewInfo?.summary;
     const propertyReviews = extractPropertyReviews(propertyData);
     firstPropertyReviews = propertyReviews;
+    const totalAvailableReviews = Number(propertySummary?.totalCount?.raw) || 0;
+
+    if (
+        propertyReviews.length > 0
+        && propertyReviews.length < propertyPageSize
+        && totalAvailableReviews > propertyReviews.length
+    ) {
+        log.info('Property page size auto-adjusted to API-supported cap', {
+            requested: propertyPageSize,
+            effective: propertyReviews.length,
+        });
+        propertyPageSize = Math.max(PROPERTY_REVIEWS_MIN_PAGE_SIZE, propertyReviews.length);
+    }
 
     for (const review of propertyReviews) {
         const enrichment = buildPropertyEnrichment(review);
@@ -1142,13 +1219,18 @@ async function main() {
         let overlayData;
 
         try {
-            overlayData = await callGraphQL({
+            const overlayCall = await callGraphQLWithSizeFallback({
                 graphqlUrl,
                 referer,
-                payload: buildOverlayReviewsPayload(hotelId, context, pageIndex, OVERLAY_REVIEWS_PAGE_SIZE, activeOverlaySortValue),
+                payloadBuilder: (size) => buildOverlayReviewsPayload(hotelId, context, pageIndex, size, activeOverlaySortValue),
                 proxyConfiguration,
                 userAgent,
+                requestedSize: overlayPageSize,
+                minimumSize: RETRY_MIN_OVERLAY_PAGE_SIZE,
+                operationLabel: `OverlayReviewsQuery page ${pageIndex}`,
             });
+            overlayData = overlayCall.data;
+            overlayPageSize = overlayCall.usedSize;
         } catch (error) {
             throw new Error(`Overlay review pagination failed at page ${pageIndex}: ${error.message}`);
         }
@@ -1156,14 +1238,18 @@ async function main() {
         let overlayReviews = extractOverlayReviews(overlayData);
         if (!overlayReviews.length && pageIndex === 1) {
             try {
-                const zeroBasedOverlay = await callGraphQL({
+                const zeroBasedOverlayCall = await callGraphQLWithSizeFallback({
                     graphqlUrl,
                     referer,
-                    payload: buildOverlayReviewsPayload(hotelId, context, 0, OVERLAY_REVIEWS_PAGE_SIZE, activeOverlaySortValue),
+                    payloadBuilder: (size) => buildOverlayReviewsPayload(hotelId, context, 0, size, activeOverlaySortValue),
                     proxyConfiguration,
                     userAgent,
+                    requestedSize: overlayPageSize,
+                    minimumSize: RETRY_MIN_OVERLAY_PAGE_SIZE,
+                    operationLabel: 'OverlayReviewsQuery page 0',
                 });
-                overlayReviews = extractOverlayReviews(zeroBasedOverlay);
+                overlayReviews = extractOverlayReviews(zeroBasedOverlayCall.data);
+                overlayPageSize = zeroBasedOverlayCall.usedSize;
                 if (overlayReviews.length) {
                     log.info('Overlay page index auto-healed from 1-based to 0-based pagination');
                 }
@@ -1174,13 +1260,28 @@ async function main() {
 
         if (!overlayReviews.length) break;
 
+        if (pageIndex === 1) {
+            const remainingBeforeOverlay = Math.max(0, resultsWanted - recordsByReviewId.size);
+            if (
+                overlayReviews.length > 0
+                && overlayReviews.length < overlayPageSize
+                && remainingBeforeOverlay > overlayReviews.length
+            ) {
+                log.info('Overlay page size auto-adjusted to API-supported cap', {
+                    requested: overlayPageSize,
+                    effective: overlayReviews.length,
+                });
+                overlayPageSize = Math.max(OVERLAY_REVIEWS_MIN_PAGE_SIZE, overlayReviews.length);
+            }
+        }
+
         for (const review of overlayReviews) {
             const record = normalizeOverlayReview(review, metadata, propertyReviewIndex.get(review.id));
             collectRecord(record);
         }
         await flushPendingBatch(`overlay_page_${pageIndex}`);
 
-        if (overlayReviews.length < OVERLAY_REVIEWS_PAGE_SIZE) {
+        if (overlayReviews.length < overlayPageSize) {
             break;
         }
     }
@@ -1188,19 +1289,24 @@ async function main() {
     const maxPropertyPages = Math.max(1, maxPages);
     for (
         let startIndex = 0;
-        startIndex < maxPropertyPages * PROPERTY_REVIEWS_PAGE_SIZE && recordsByReviewId.size < resultsWanted;
-        startIndex += PROPERTY_REVIEWS_PAGE_SIZE
+        startIndex < maxPropertyPages * propertyPageSize && recordsByReviewId.size < resultsWanted;
+        startIndex += propertyPageSize
     ) {
         let pagedPropertyData = null;
         if (!(startIndex === 0 && firstPropertyReviews.length)) {
             try {
-                pagedPropertyData = await callGraphQL({
+                const pagedPropertyCall = await callGraphQLWithSizeFallback({
                     graphqlUrl,
                     referer: propertyUrl,
-                    payload: buildPropertyReviewsPayload(hotelId, context, startIndex, PROPERTY_REVIEWS_PAGE_SIZE, activePropertySortValue),
+                    payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, context, startIndex, size, activePropertySortValue),
                     proxyConfiguration,
                     userAgent,
+                    requestedSize: propertyPageSize,
+                    minimumSize: RETRY_MIN_PROPERTY_PAGE_SIZE,
+                    operationLabel: `PropertyReviewsQuery startIndex ${startIndex}`,
                 });
+                pagedPropertyData = pagedPropertyCall.data;
+                propertyPageSize = pagedPropertyCall.usedSize;
             } catch (error) {
                 throw new Error(`Property review pagination failed at startIndex ${startIndex} (sort ${activePropertySortValue || 'default'}): ${error.message}`);
             }
@@ -1223,7 +1329,7 @@ async function main() {
         }
         await flushPendingBatch(`property_start_${startIndex}`);
 
-        if (pagedPropertyReviews.length < PROPERTY_REVIEWS_PAGE_SIZE) {
+        if (pagedPropertyReviews.length < propertyPageSize) {
             break;
         }
     }

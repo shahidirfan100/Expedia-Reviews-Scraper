@@ -4,7 +4,7 @@
   "description": "Extract guest reviews from Expedia hotel pages and save clean review datasets.",
   "type": "module",
   "dependencies": {
-    "apify": "^3.7.0",
+    "apify": "^3.7.2",
     "crawlee": "^3.16.0"
   },
   "devDependencies": {
