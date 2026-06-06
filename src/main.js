@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises';
+
 import { Actor, log } from 'apify';
 import { Dataset, gotScraping } from 'crawlee';
 
@@ -68,6 +70,68 @@ const MONTH_INDEX = {
 
 function randomUserAgent() {
     return USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
+}
+
+async function getRuntimeInput() {
+    const actorInput = (await Actor.getInput()) || {};
+    if (Object.keys(actorInput).length) return actorInput;
+
+    try {
+        const localInput = JSON.parse(await readFile(new URL('../INPUT.json', import.meta.url), 'utf8'));
+        if (localInput && typeof localInput === 'object' && Object.keys(localInput).length) {
+            log.info('Actor.getInput() returned empty input, using local INPUT.json fallback');
+            return localInput;
+        }
+    } catch (error) {
+        log.debug('Local INPUT.json fallback unavailable', { message: error.message });
+    }
+
+    return actorInput;
+}
+
+function detectOperatingSystemFromUserAgent(userAgent) {
+    if (/Mac OS X/i.test(userAgent)) return 'macos';
+    if (/Linux/i.test(userAgent)) return 'linux';
+    return 'windows';
+}
+
+function buildBrowserLikeHeaders({
+    requestUrl,
+    referer,
+    userAgent,
+    accept,
+    contentType,
+    operationName,
+    navigation = false,
+}) {
+    const { origin } = new URL(requestUrl);
+    const headers = {
+        accept,
+        'accept-language': 'en-US,en;q=0.9',
+        'cache-control': 'no-cache',
+        pragma: 'no-cache',
+        priority: navigation ? 'u=0, i' : 'u=1, i',
+        referer,
+        'user-agent': userAgent,
+    };
+
+    if (navigation) {
+        headers['sec-fetch-dest'] = 'document';
+        headers['sec-fetch-mode'] = 'navigate';
+        headers['sec-fetch-site'] = 'same-origin';
+        headers['sec-fetch-user'] = '?1';
+        headers['upgrade-insecure-requests'] = '1';
+    } else {
+        headers['client-info'] = 'expedia-reviews-scraper';
+        headers['content-type'] = contentType;
+        headers.origin = origin;
+        headers['sec-fetch-dest'] = 'empty';
+        headers['sec-fetch-mode'] = 'cors';
+        headers['sec-fetch-site'] = 'same-origin';
+        if (operationName) headers['x-apollo-operation-name'] = operationName;
+    }
+
+    return headers;
 }
 
 function compactObject(value) {
@@ -601,18 +665,24 @@ async function callGraphQL({ graphqlUrl, referer, payload, proxyConfiguration, u
         try {
             const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl() : undefined;
             const attemptUserAgent = attempt > 1 ? randomUserAgent() : userAgent;
+            const operatingSystem = detectOperatingSystemFromUserAgent(attemptUserAgent);
 
             const response = await gotScraping({
                 url: graphqlUrl,
                 method: 'POST',
-                headers: {
-                    accept: '*/*',
-                    'accept-language': 'en-US,en;q=0.9',
-                    'client-info': 'expedia-reviews-scraper',
-                    'content-type': 'application/json',
-                    origin: new URL(graphqlUrl).origin,
+                headers: buildBrowserLikeHeaders({
+                    requestUrl: graphqlUrl,
                     referer,
-                    'user-agent': attemptUserAgent,
+                    userAgent: attemptUserAgent,
+                    accept: '*/*',
+                    contentType: 'application/json',
+                    operationName: payload.operationName,
+                }),
+                headerGeneratorOptions: {
+                    browsers: [{ name: 'firefox', minVersion: 147, maxVersion: 147 }],
+                    devices: ['desktop'],
+                    locales: ['en-US'],
+                    operatingSystems: [operatingSystem],
                 },
                 json: [payload],
                 responseType: 'json',
@@ -907,12 +977,21 @@ async function resolveHotelName({ propertyUrl, proxyConfiguration, userAgent }) 
 
     try {
         const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl() : undefined;
+        const operatingSystem = detectOperatingSystemFromUserAgent(userAgent);
         const response = await gotScraping({
             url: propertyUrl,
-            headers: {
-                accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                'accept-language': 'en-US,en;q=0.9',
-                'user-agent': userAgent,
+            headers: buildBrowserLikeHeaders({
+                requestUrl: propertyUrl,
+                referer: propertyUrl,
+                userAgent,
+                accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+                navigation: true,
+            }),
+            headerGeneratorOptions: {
+                browsers: [{ name: 'firefox', minVersion: 147, maxVersion: 147 }],
+                devices: ['desktop'],
+                locales: ['en-US'],
+                operatingSystems: [operatingSystem],
             },
             proxyUrl,
             retry: { limit: 0 },
@@ -1014,7 +1093,7 @@ function normalizePropertyReview(propertyReview, metadata) {
 }
 
 async function main() {
-    const input = (await Actor.getInput()) || {};
+    const input = await getRuntimeInput();
     const {
         startUrl,
         hotelId: hotelIdInput,
@@ -1156,24 +1235,35 @@ async function main() {
         activeOverlaySortValue = resolvedSortValue || activeOverlaySortValue;
 
         if (resolvedSortValue && resolvedSortValue !== activePropertySortValue) {
+            const previousPropertySortValue = activePropertySortValue;
+            const previousOverlaySortValue = activeOverlaySortValue;
             log.info('Adjusted review sort to Expedia-provided option', {
                 requestedSort: reviewSortTitle,
                 sortValue: resolvedSortValue,
             });
             activePropertySortValue = resolvedSortValue;
 
-            const sortedPropertyCall = await callGraphQLWithSizeFallback({
-                graphqlUrl,
-                referer: propertyUrl,
-                payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, context, 0, size, activePropertySortValue),
-                proxyConfiguration,
-                userAgent,
-                requestedSize: propertyPageSize,
-                minimumSize: RETRY_MIN_PROPERTY_PAGE_SIZE,
-                operationLabel: 'PropertyReviewsQuery sorted page 0',
-            });
-            propertyData = sortedPropertyCall.data;
-            propertyPageSize = sortedPropertyCall.usedSize;
+            try {
+                const sortedPropertyCall = await callGraphQLWithSizeFallback({
+                    graphqlUrl,
+                    referer: propertyUrl,
+                    payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, context, 0, size, activePropertySortValue),
+                    proxyConfiguration,
+                    userAgent,
+                    requestedSize: propertyPageSize,
+                    minimumSize: RETRY_MIN_PROPERTY_PAGE_SIZE,
+                    operationLabel: 'PropertyReviewsQuery sorted page 0',
+                });
+                propertyData = sortedPropertyCall.data;
+                propertyPageSize = sortedPropertyCall.usedSize;
+            } catch (error) {
+                activePropertySortValue = previousPropertySortValue;
+                activeOverlaySortValue = previousOverlaySortValue;
+                log.warning('Sorted property review request failed, continuing with the initial property review response', {
+                    requestedSort: reviewSortTitle,
+                    message: error.message,
+                });
+            }
         }
     }
 
@@ -1232,7 +1322,12 @@ async function main() {
             overlayData = overlayCall.data;
             overlayPageSize = overlayCall.usedSize;
         } catch (error) {
-            throw new Error(`Overlay review pagination failed at page ${pageIndex}: ${error.message}`);
+            log.warning('Overlay review pagination failed, continuing with collected/property review data', {
+                pageIndex,
+                message: error.message,
+                collectedSoFar: recordsByReviewId.size,
+            });
+            break;
         }
 
         let overlayReviews = extractOverlayReviews(overlayData);
@@ -1308,7 +1403,13 @@ async function main() {
                 pagedPropertyData = pagedPropertyCall.data;
                 propertyPageSize = pagedPropertyCall.usedSize;
             } catch (error) {
-                throw new Error(`Property review pagination failed at startIndex ${startIndex} (sort ${activePropertySortValue || 'default'}): ${error.message}`);
+                log.warning('Property review pagination failed, returning the reviews collected so far', {
+                    startIndex,
+                    sortValue: activePropertySortValue || 'default',
+                    message: error.message,
+                    collectedSoFar: recordsByReviewId.size,
+                });
+                break;
             }
         }
 
