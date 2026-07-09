@@ -2,21 +2,27 @@ import { readFile } from 'node:fs/promises';
 
 import { Actor, log } from 'apify';
 import { Dataset, gotScraping } from 'crawlee';
+import { CookieJar } from 'tough-cookie';
 
 await Actor.init();
 
-const USER_AGENTS = [
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0',
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 15.7; rv:147.0) Gecko/20100101 Firefox/147.0',
-    'Mozilla/5.0 (X11; Linux x86_64; rv:147.0) Gecko/20100101 Firefox/147.0',
+const BROWSER_PROFILES = [
+    { ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0', type: 'firefox', os: 'windows', mobile: false },
+    { ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15.7; rv:147.0) Gecko/20100101 Firefox/147.0', type: 'firefox', os: 'macos', mobile: false },
+    { ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36', type: 'chrome', os: 'windows', mobile: false },
+    { ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36', type: 'chrome', os: 'macos', mobile: false },
+    { ua: 'Mozilla/5.0 (Linux; Android 15; SM-S938B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36', type: 'chrome', os: 'android', mobile: true },
+    { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1', type: 'safari', os: 'ios', mobile: true },
 ];
 
 const PROPERTY_REVIEWS_MIN_PAGE_SIZE = 25;
 const OVERLAY_REVIEWS_MIN_PAGE_SIZE = 10;
-const PROPERTY_REVIEWS_MAX_PAGE_SIZE = 200;
-const OVERLAY_REVIEWS_MAX_PAGE_SIZE = 100;
+const PROPERTY_REVIEWS_MAX_PAGE_SIZE = 50;
+const OVERLAY_REVIEWS_MAX_PAGE_SIZE = 50;
 const RETRY_MIN_PROPERTY_PAGE_SIZE = 5;
 const RETRY_MIN_OVERLAY_PAGE_SIZE = 5;
+const GRAPHQL_MIN_DELAY_MS = 800;
+const GRAPHQL_MAX_DELAY_MS = 2200;
 
 const PROPERTY_REVIEWS_QUERY = {
     operationName: 'PropertyReviewsQuery',
@@ -68,8 +74,30 @@ const MONTH_INDEX = {
     dec: '12',
 };
 
-function randomUserAgent() {
-    return USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
+let sharedCookieJar;
+let activeBrowserProfile;
+let currentDuaId;
+
+function randomProfile() {
+    return BROWSER_PROFILES[Math.floor(Math.random() * BROWSER_PROFILES.length)];
+}
+
+function getBrowserHeaders(profile) {
+    if (profile.type === 'chrome') {
+        let platform;
+        if (profile.os === 'macos') platform = 'macOS';
+        else if (profile.os === 'android') platform = 'Android';
+        else platform = 'Windows';
+        return {
+            'sec-ch-ua': '"Chromium";v="134", "Google Chrome";v="134", "Not:A-Brand";v="24"',
+            'sec-ch-ua-mobile': profile.mobile ? '?1' : '?0',
+            'sec-ch-ua-platform': `"${platform}"`,
+        };
+    }
+    if (profile.type === 'safari') {
+        return {};
+    }
+    return {};
 }
 
 async function getRuntimeInput() {
@@ -102,6 +130,7 @@ function buildBrowserLikeHeaders({
     accept,
     contentType,
     operationName,
+    browserProfile,
     navigation = false,
 }) {
     const { origin } = new URL(requestUrl);
@@ -110,25 +139,28 @@ function buildBrowserLikeHeaders({
         'accept-language': 'en-US,en;q=0.9',
         'cache-control': 'no-cache',
         pragma: 'no-cache',
-        priority: navigation ? 'u=0, i' : 'u=1, i',
         referer,
         'user-agent': userAgent,
     };
 
     if (navigation) {
+        headers.priority = 'u=0, i';
         headers['sec-fetch-dest'] = 'document';
         headers['sec-fetch-mode'] = 'navigate';
         headers['sec-fetch-site'] = 'same-origin';
         headers['sec-fetch-user'] = '?1';
         headers['upgrade-insecure-requests'] = '1';
+        if (browserProfile) Object.assign(headers, getBrowserHeaders(browserProfile));
     } else {
-        headers['client-info'] = 'expedia-reviews-scraper';
+        headers.priority = 'u=1, i';
+        headers['client-info'] = 'expedia-web/1.0.0';
         headers['content-type'] = contentType;
         headers.origin = origin;
         headers['sec-fetch-dest'] = 'empty';
         headers['sec-fetch-mode'] = 'cors';
         headers['sec-fetch-site'] = 'same-origin';
         if (operationName) headers['x-apollo-operation-name'] = operationName;
+        if (browserProfile) Object.assign(headers, getBrowserHeaders(browserProfile));
     }
 
     return headers;
@@ -173,10 +205,42 @@ function uniqueValues(values) {
     return [...new Set(values.filter(Boolean))];
 }
 
+function ci(obj, key) {
+    if (!obj || typeof obj !== 'object') return undefined;
+    if (key in obj) return obj[key];
+    const lower = key.toLowerCase();
+    for (const k of Object.keys(obj)) {
+        if (k.toLowerCase() === lower) return obj[k];
+    }
+    return undefined;
+}
+
+function ciDeepGet(obj, path) {
+    if (!obj || typeof obj !== 'object') return undefined;
+    const keys = path.split('.');
+    let current = obj;
+    for (const key of keys) {
+        if (current == null || typeof current !== 'object') return undefined;
+        const found = ci(current, key);
+        if (found === undefined) return undefined;
+        current = found;
+    }
+    return current;
+}
+
+function safeJsonParse(value) {
+    if (typeof value !== 'string') return value;
+    try { return JSON.parse(value); } catch { return value; }
+}
+
 function sleep(ms) {
     return new Promise((resolve) => {
         setTimeout(resolve, ms);
     });
+}
+
+function randomDelay(minMs, maxMs) {
+    return minMs + Math.floor(Math.random() * Math.max(1, maxMs - minMs));
 }
 
 function normalizeReviewSortInput(value) {
@@ -185,16 +249,20 @@ function normalizeReviewSortInput(value) {
 }
 
 function extractSortByOptions(propertyData) {
-    const blocks = propertyData?.propertyInfo?.reviewInfo?.sortAndFilter?.sortAndFilter;
+    const sortAndFilter = ciDeepGet(propertyData, 'propertyInfo.reviewInfo.sortAndFilter.sortAndFilter');
+    let blocks = sortAndFilter;
+    if (!Array.isArray(blocks)) {
+        blocks = ciDeepGet(propertyData, 'propertyinfo.reviewinfo.sortandfilter.sortandfilter');
+    }
     if (!Array.isArray(blocks)) return [];
 
-    const sortByBlock = blocks.find((entry) => cleanText(entry?.name)?.toLowerCase() === 'sortby');
+    const sortByBlock = blocks.find((entry) => cleanText(ci(entry, 'name'))?.toLowerCase() === 'sortby');
     const options = Array.isArray(sortByBlock?.options) ? sortByBlock.options : [];
     return options
         .map((entry) => ({
-            label: cleanText(entry?.label),
-            optionValue: cleanText(entry?.optionValue),
-            isSelected: Boolean(entry?.isSelected),
+            label: cleanText(ci(entry, 'label')),
+            optionValue: cleanText(ci(entry, 'optionValue') || ci(entry, 'value')),
+            isSelected: Boolean(ci(entry, 'isSelected') || ci(entry, 'selected')),
         }))
         .filter((entry) => entry.optionValue);
 }
@@ -211,13 +279,16 @@ function resolveSortValueFromOptions(requestedSortKey, options) {
 }
 
 function extractPropertyReviews(propertyData) {
-    const reviewInfo = propertyData?.propertyInfo?.reviewInfo;
+    const reviewInfo = propertyData?.propertyInfo?.reviewInfo
+        || ciDeepGet(propertyData, 'propertyInfo.reviewInfo');
     if (!reviewInfo || typeof reviewInfo !== 'object') return [];
 
+    const reviewsVal = ci(reviewInfo, 'reviews');
     const candidates = [
-        reviewInfo.reviews,
-        reviewInfo.reviews?.content?.reviews,
-        reviewInfo.reviews?.details,
+        reviewsVal,
+        ciDeepGet(reviewsVal, 'content.reviews'),
+        ci(reviewsVal, 'details'),
+        ci(reviewInfo, 'details'),
     ];
 
     for (const candidate of candidates) {
@@ -228,15 +299,14 @@ function extractPropertyReviews(propertyData) {
 }
 
 function extractOverlayReviews(overlayData) {
-    const candidates = [
-        overlayData?.productReviewDetails?.reviews?.details,
-        overlayData?.productReviewDetails?.reviews?.content?.reviews,
-        overlayData?.productReviewDetails?.details,
-    ];
+    const reviewDetails = ciDeepGet(overlayData, 'productReviewDetails.reviews.details');
+    if (Array.isArray(reviewDetails)) return reviewDetails;
 
-    for (const candidate of candidates) {
-        if (Array.isArray(candidate)) return candidate;
-    }
+    const reviewsContent = ciDeepGet(overlayData, 'productReviewDetails.reviews.content.reviews');
+    if (Array.isArray(reviewsContent)) return reviewsContent;
+
+    const directDetails = ciDeepGet(overlayData, 'productReviewDetails.details');
+    if (Array.isArray(directDetails)) return directDetails;
 
     return [];
 }
@@ -255,9 +325,17 @@ function normalizeUrlInput(input) {
         if (!cleaned) return undefined;
 
         const extracted = cleaned.match(/https?:\/\/[^\s<>"']+/i)?.[0] || cleaned;
-        return extracted
+        const trimmed = extracted
             .replace(/^[\s"'`<[({]+/, '')
             .replace(/[\s"'`>\])}.,;!?]+$/, '');
+
+        // Strip query params from hotel page URLs to avoid tracking/fingerprinting
+        if (/\.Hotel-Information/i.test(trimmed)) {
+            const qIndex = trimmed.indexOf('?');
+            if (qIndex !== -1) return trimmed.slice(0, qIndex);
+        }
+
+        return trimmed;
     };
 
     if (typeof input === 'string') return normalizeString(input);
@@ -502,14 +580,14 @@ function extractTravelerIdentity(value) {
     return { traveler_name: cleaned };
 }
 
-function buildContext(duaid) {
+function buildContext(duaid, browserProfile = activeBrowserProfile) {
     return {
         siteId: 1,
         locale: 'en_US',
         eapid: 0,
         tpid: 1,
         currency: 'USD',
-        device: { type: 'DESKTOP' },
+        device: { type: browserProfile?.mobile ? 'MOBILE_PHONE' : 'DESKTOP' },
         identity: {
             duaid,
             authState: 'ANONYMOUS',
@@ -629,12 +707,13 @@ async function callGraphQLWithSizeFallback({
     ]);
 
     let lastError;
+    let sessionRotated = false;
     for (const size of sizeSequence) {
         try {
             const data = await callGraphQL({
                 graphqlUrl,
                 referer,
-                payload: payloadBuilder(size),
+                buildPayload: () => payloadBuilder(size),
                 proxyConfiguration,
                 userAgent,
             });
@@ -643,30 +722,63 @@ async function callGraphQLWithSizeFallback({
         } catch (error) {
             lastError = error;
             const statusCode = error.response?.statusCode || error.statusCode;
-            if (statusCode !== 429 || size === minimumSize) {
+            const isRetryable = !statusCode || statusCode === 429 || (statusCode >= 500 && statusCode < 600);
+            if (!isRetryable) {
                 throw error;
             }
 
-            log.warning(`${operationLabel} hit rate limit, retrying with smaller batch size`, {
+            if (size === minimumSize) {
+                if (!sessionRotated) {
+                    // All sizes exhausted with retryable error — rotate session and retry once
+                    sessionRotated = true;
+                    currentDuaId = crypto.randomUUID();
+                    sharedCookieJar = new CookieJar();
+                    log.warning(`${operationLabel} rate limited across all sizes, rotating session duaid`, {
+                        statusCode,
+                        newDuaId: currentDuaId.slice(0, 8),
+                    });
+                    await sleep(randomDelay(30000, 60000));
+                    continue;
+                }
+                throw error;
+            }
+
+            log.warning(`${operationLabel} request failed, retrying with smaller batch size`, {
                 statusCode,
                 previousSize: size,
                 nextSize: sizeSequence.find((candidate) => candidate < size) || minimumSize,
             });
+
+            const fallbackDelay = statusCode === 429 ? randomDelay(20000, 45000) : randomDelay(5000, 10000);
+            await sleep(fallbackDelay);
         }
     }
 
     throw lastError;
 }
 
-async function callGraphQL({ graphqlUrl, referer, payload, proxyConfiguration, userAgent }) {
+async function callGraphQL({ graphqlUrl, referer, payload, buildPayload, proxyConfiguration, _userAgent, browserProfile, cookieJar } = {}) {
     let lastError;
+    let jar = cookieJar || sharedCookieJar;
+    const activeProfile = browserProfile || activeBrowserProfile || randomProfile();
 
     for (let attempt = 1; attempt <= 5; attempt++) {
+        const currentPayload = typeof buildPayload === 'function' ? buildPayload() : payload;
+        if (!currentPayload) throw new Error('Failed to build GraphQL payload');
+        const opName = currentPayload.operationName;
         try {
             const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl() : undefined;
-            const attemptUserAgent = attempt > 1 ? randomUserAgent() : userAgent;
+            const attemptProfile = attempt > 1 ? randomProfile() : activeProfile;
+            const attemptUserAgent = attemptProfile.ua;
             const operatingSystem = detectOperatingSystemFromUserAgent(attemptUserAgent);
 
+            const genOptions = {
+                browsers: [{ name: ({ firefox: 'firefox', safari: 'safari' })[attemptProfile.type] || 'chrome', minVersion: 120, maxVersion: 135 }],
+                devices: [attemptProfile.mobile ? 'mobile' : 'desktop'],
+                locales: ['en-US'],
+                operatingSystems: [operatingSystem],
+            };
+            await sleep(randomDelay(GRAPHQL_MIN_DELAY_MS, GRAPHQL_MAX_DELAY_MS));
             const response = await gotScraping({
                 url: graphqlUrl,
                 method: 'POST',
@@ -676,28 +788,36 @@ async function callGraphQL({ graphqlUrl, referer, payload, proxyConfiguration, u
                     userAgent: attemptUserAgent,
                     accept: '*/*',
                     contentType: 'application/json',
-                    operationName: payload.operationName,
+                    operationName: opName,
+                    browserProfile: attemptProfile,
                 }),
-                headerGeneratorOptions: {
-                    browsers: [{ name: 'firefox', minVersion: 147, maxVersion: 147 }],
-                    devices: ['desktop'],
-                    locales: ['en-US'],
-                    operatingSystems: [operatingSystem],
-                },
-                json: [payload],
+                headerGeneratorOptions: genOptions,
+                cookieJar: jar,
+                json: [currentPayload],
                 responseType: 'json',
                 proxyUrl,
                 retry: { limit: 0 },
+                useHeaderGenerator: false,
                 timeout: { request: 60000 },
             });
 
+            const body = safeJsonParse(response.body);
+            if (typeof body === 'string') {
+                const isHtml = body.trim().startsWith('<');
+                const errorMsg = isHtml ? 'Expedia returned HTML instead of JSON (blocked/tracking)' : 'Expedia returned non-JSON response';
+                const statusCode = response.statusCode || 403;
+                const parseError = new Error(`${errorMsg} (status ${statusCode})`);
+                parseError.statusCode = statusCode;
+                throw parseError;
+            }
+
             let result;
-            if (Array.isArray(response.body)) {
-                result = response.body[0];
-            } else if (Array.isArray(response.body?.responses)) {
-                result = response.body.responses[0];
+            if (Array.isArray(body)) {
+                result = body[0];
+            } else if (Array.isArray(body?.responses)) {
+                result = body.responses[0];
             } else {
-                result = response.body;
+                result = body;
             }
 
             if (!result || typeof result !== 'object') {
@@ -712,30 +832,47 @@ async function callGraphQL({ graphqlUrl, referer, payload, proxyConfiguration, u
                 throw apiError;
             }
 
-            if (Array.isArray(result.errors) && result.errors.length) {
-                throw new Error(result.errors.map((entry) => entry.message).filter(Boolean).join('; '));
+            const gqlErrors = ci(result, 'errors');
+            if (Array.isArray(gqlErrors) && gqlErrors.length) {
+                throw new Error(gqlErrors.map((entry) => entry.message).filter(Boolean).join('; '));
             }
 
-            if (!result.data || typeof result.data !== 'object') {
+            const data = ci(result, 'data');
+            if (!data || typeof data !== 'object') {
                 throw new Error('Unexpected GraphQL response shape');
             }
 
-            return result.data;
+            await sleep(randomDelay(300, 900));
+            return data;
         } catch (error) {
             lastError = error;
             const statusCode = error.response?.statusCode || error.statusCode;
+            const isHtmlBlock = /HTML|blocked/i.test(error.message);
             const details = {
-                operationName: payload.operationName,
+                operationName: opName,
                 attempt,
                 statusCode,
                 message: error.message,
             };
 
-            if (attempt < 5) {
-                log.debug('GraphQL request failed, retrying', details);
-                const baseDelayMs = statusCode === 429 ? 1500 : 600;
-                const jitterMs = Math.floor(Math.random() * 250);
-                const delayMs = Math.min(9000, baseDelayMs * attempt + jitterMs);
+            if (attempt < 5 && !isHtmlBlock) {
+                log.warning('GraphQL request failed, retrying', details);
+                let baseDelayMs = 1000;
+                if (statusCode === 429) {
+                    baseDelayMs = 20000;
+                    currentDuaId = crypto.randomUUID();
+                    if (!cookieJar) {
+                        sharedCookieJar = new CookieJar();
+                        jar = sharedCookieJar;
+                    }
+                    log.info('Rotated anonymous Expedia session after rate limit', {
+                        operationName: opName,
+                        newDuaId: currentDuaId.slice(0, 8),
+                    });
+                }
+                else if (statusCode >= 500) baseDelayMs = 2000;
+                const jitterMs = randomDelay(3000, 12000);
+                const delayMs = Math.min(120000, baseDelayMs * 2 ** (attempt - 1) + jitterMs);
                 await sleep(delayMs);
             } else {
                 log.error('GraphQL request failed after retries', details);
@@ -845,56 +982,72 @@ function extractPublishedDate(messages, fallback) {
 }
 
 function extractLanguage(overlayReview, enrichment) {
+    const tInfo = ci(overlayReview, 'translationInfo') || overlayReview?.translationInfo;
+    const review = ci(overlayReview, 'review') || overlayReview?.review;
     return cleanText(
-        overlayReview?.translationInfo?.sourceLocale
-        || overlayReview?.translationInfo?.originalLocale
-        || overlayReview?.translationInfo?.locale
-        || overlayReview?.review?.locale
-        || overlayReview?.review?.translationInfo?.sourceLocale
+        ci(tInfo, 'sourceLocale')
+        || ci(tInfo, 'originalLocale')
+        || ci(tInfo, 'locale')
+        || ci(review, 'locale')
+        || ci(ci(review, 'translationInfo'), 'sourceLocale')
         || enrichment?.language,
     );
 }
 
 function extractHelpfulVotes(propertyReview) {
-    const helpful = (propertyReview?.reviewInteractionSections || []).find((entry) => entry.reviewInteractionType === 'HELPFUL_REVIEW');
+    const sections = ci(propertyReview, 'reviewInteractionSections') || propertyReview?.reviewInteractionSections || [];
+    const helpful = (Array.isArray(sections) ? sections : []).find(
+        (entry) => ci(entry, 'reviewInteractionType') === 'HELPFUL_REVIEW' || entry?.reviewInteractionType === 'HELPFUL_REVIEW',
+    );
     if (!helpful) return undefined;
 
-    const votes = Number(helpful.primaryDisplayString);
+    const display = ci(helpful, 'primaryDisplayString') || helpful?.primaryDisplayString;
+    const votes = Number(display);
     return Number.isFinite(votes) && votes > 0 ? votes : undefined;
 }
 
 function buildPropertyEnrichment(propertyReview) {
-    const footerMessages = Array.isArray(propertyReview?.reviewFooter?.messages)
-        ? propertyReview.reviewFooter.messages
+    if (!propertyReview || typeof propertyReview !== 'object') return {};
+
+    const reviewFooter = ci(propertyReview, 'reviewFooter') || propertyReview?.reviewFooter;
+    const footerMessages = Array.isArray(reviewFooter?.messages)
+        ? reviewFooter.messages
         : [];
 
     const stayText = cleanText(footerMessages[0]?.text?.text);
     const managementResponse = extractManagementResponse(propertyReview);
+
+    const authorAttr = ci(propertyReview, 'reviewAuthorAttribution') || propertyReview?.reviewAuthorAttribution;
+    const reviewer = ci(propertyReview, 'reviewer') || propertyReview?.reviewer;
+    const author = ci(propertyReview, 'author') || propertyReview?.author;
     const travelerIdentity = extractTravelerIdentity(
-        propertyReview?.reviewAuthorAttribution?.text
-        || propertyReview?.reviewer?.name
-        || propertyReview?.author?.name,
+        ci(authorAttr, 'text')
+        || ci(reviewer, 'name')
+        || ci(author, 'name'),
     );
 
+    const submissionTime = ci(propertyReview, 'submissionTime') || propertyReview?.submissionTime;
+    const tInfo = ci(propertyReview, 'translationInfo') || propertyReview?.translationInfo;
+
     return compactObject({
-        review_id: cleanText(propertyReview?.id),
-        rating: parseRating(propertyReview?.reviewScoreWithDescription?.value),
-        title: cleanText(propertyReview?.title),
-        review_text: cleanText(propertyReview?.text),
+        review_id: cleanText(ci(propertyReview, 'id') || propertyReview?.id),
+        rating: parseRating(ciDeepGet(propertyReview, 'reviewScoreWithDescription.value')),
+        title: cleanText(ci(propertyReview, 'title')),
+        review_text: cleanText(ci(propertyReview, 'text')),
         published_date: normalizePublishedDate(
-            propertyReview?.submissionTimeLocalized
-            || propertyReview?.submissionTime?.localizedDate
-            || propertyReview?.submissionTime?.formattedDate
-            || propertyReview?.submissionTime?.longDateFormat
-            || propertyReview?.submissionTime?.raw,
+            ci(propertyReview, 'submissionTimeLocalized')
+            || ci(submissionTime, 'localizedDate')
+            || ci(submissionTime, 'formattedDate')
+            || ci(submissionTime, 'longDateFormat')
+            || ci(submissionTime, 'raw'),
         ),
-        stay_date: normalizeStayDate(stayText || propertyReview?.stayDuration),
+        stay_date: normalizeStayDate(stayText || ci(propertyReview, 'stayDuration')),
         traveler_name: travelerIdentity.traveler_name,
         traveler_location: travelerIdentity.traveler_location,
         language: cleanText(
-            propertyReview?.locale
-            || propertyReview?.language
-            || propertyReview?.translationInfo?.sourceLocale,
+            ci(propertyReview, 'locale')
+            || ci(propertyReview, 'language')
+            || ci(tInfo, 'sourceLocale'),
         ),
         helpful_votes: extractHelpfulVotes(propertyReview),
         review_sentiments: extractSentiments(propertyReview),
@@ -971,30 +1124,36 @@ function extractHotelNameFromHtml(html) {
     return undefined;
 }
 
-async function resolveHotelName({ propertyUrl, proxyConfiguration, userAgent }) {
+async function resolveHotelName({ propertyUrl, proxyConfiguration, userAgent, cookieJar, browserProfile }) {
     const urlName = extractHotelNameFromUrl(propertyUrl);
     if (urlName && !isPlaceholderHotelName(urlName)) return urlName;
 
     try {
+        const profile = browserProfile || activeBrowserProfile || randomProfile();
+        const ua = userAgent || profile.ua;
         const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl() : undefined;
-        const operatingSystem = detectOperatingSystemFromUserAgent(userAgent);
+        const operatingSystem = detectOperatingSystemFromUserAgent(ua);
+        const jar = cookieJar || sharedCookieJar;
         const response = await gotScraping({
             url: propertyUrl,
             headers: buildBrowserLikeHeaders({
                 requestUrl: propertyUrl,
                 referer: propertyUrl,
-                userAgent,
+                userAgent: ua,
                 accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
                 navigation: true,
+                browserProfile: profile,
             }),
             headerGeneratorOptions: {
-                browsers: [{ name: 'firefox', minVersion: 147, maxVersion: 147 }],
-                devices: ['desktop'],
+                browsers: [{ name: ({ firefox: 'firefox', safari: 'safari' })[profile.type] || 'chrome', minVersion: 120, maxVersion: 135 }],
+                devices: [profile.mobile ? 'mobile' : 'desktop'],
                 locales: ['en-US'],
                 operatingSystems: [operatingSystem],
             },
+            cookieJar: jar,
             proxyUrl,
             retry: { limit: 0 },
+            useHeaderGenerator: false,
             timeout: { request: 60000 },
         });
 
@@ -1008,6 +1167,45 @@ async function resolveHotelName({ propertyUrl, proxyConfiguration, userAgent }) 
     }
 
     return urlName;
+}
+
+async function warmUpExpediaSession({ propertyUrl, referer, proxyConfiguration, browserProfile, cookieJar }) {
+    const profile = browserProfile || activeBrowserProfile || randomProfile();
+    const { ua } = profile;
+    const jar = cookieJar || sharedCookieJar;
+    const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl() : undefined;
+
+    try {
+        const response = await gotScraping({
+            url: referer || propertyUrl,
+            headers: buildBrowserLikeHeaders({
+                requestUrl: propertyUrl,
+                referer: propertyUrl,
+                userAgent: ua,
+                accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+                navigation: true,
+                browserProfile: profile,
+            }),
+            cookieJar: jar,
+            proxyUrl,
+            retry: { limit: 0 },
+            useHeaderGenerator: false,
+            timeout: { request: 60000 },
+        });
+
+        const body = String(response.body || '');
+        log.debug('Warmed Expedia browser session', {
+            statusCode: response.statusCode,
+            profile: `${profile.os}-${profile.type}${profile.mobile ? '-mobile' : ''}`,
+            bodyLength: body.length,
+            blocked: /Access Denied|captcha|robot|Pardon Our Interruption/i.test(body),
+        });
+        await sleep(randomDelay(500, 1200));
+    } catch (error) {
+        log.warning('Expedia browser session warmup failed, continuing with GraphQL request', {
+            message: error.message,
+        });
+    }
 }
 
 function normalizeOverlayReview(overlayReview, metadata, enrichment = {}) {
@@ -1132,8 +1330,12 @@ async function main() {
     const scrapedAt = new Date().toISOString();
     const referer = `${propertyUrl}?pwaDialog=product-reviews`;
     const graphqlUrl = new URL('/graphql', propertyUrl).toString();
-    const userAgent = randomUserAgent();
-    const context = buildContext(crypto.randomUUID());
+    activeBrowserProfile = randomProfile();
+    sharedCookieJar = new CookieJar();
+    const browserProfile = activeBrowserProfile;
+    const userAgent = browserProfile.ua;
+    currentDuaId = crypto.randomUUID();
+    const getContext = () => buildContext(currentDuaId);
 
     let proxyConfiguration;
     if (proxyInput) {
@@ -1146,10 +1348,20 @@ async function main() {
         }
     }
 
+    await warmUpExpediaSession({
+        propertyUrl,
+        referer,
+        proxyConfiguration,
+        browserProfile,
+        cookieJar: sharedCookieJar,
+    });
+
     const hotelName = await resolveHotelName({
         propertyUrl,
         proxyConfiguration,
         userAgent,
+        cookieJar: sharedCookieJar,
+        browserProfile,
     }) || extractHotelNameFromUrl(propertyUrl) || extractHotelNameFromUrl(normalizedStartUrl);
 
     log.info('Starting Expedia review extraction', {
@@ -1187,7 +1399,7 @@ async function main() {
         const batch = pendingBatch.splice(0, pendingBatch.length);
         await Dataset.pushData(batch);
         totalPushed += batch.length;
-        log.info('Pushed review batch', {
+        log.debug('Pushed review batch', {
             source,
             batchSize: batch.length,
             totalPushed,
@@ -1210,24 +1422,53 @@ async function main() {
 
         if (!existingRecord) {
             const collected = recordsByReviewId.size;
-            if (collected === resultsWanted || collected % 10 === 0) {
+            if (collected === resultsWanted || collected % 50 === 0) {
                 log.info(`Collected ${collected}/${resultsWanted} unique reviews`);
             }
         }
     };
 
-    const firstPropertyCall = await callGraphQLWithSizeFallback({
-        graphqlUrl,
-        referer: propertyUrl,
-        payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, context, 0, size, activePropertySortValue),
-        proxyConfiguration,
-        userAgent,
-        requestedSize: propertyPageSize,
-        minimumSize: RETRY_MIN_PROPERTY_PAGE_SIZE,
-        operationLabel: 'PropertyReviewsQuery page 0',
-    });
-    let propertyData = firstPropertyCall.data;
-    propertyPageSize = firstPropertyCall.usedSize;
+    let propertyData;
+    try {
+        const firstPropertyCall = await callGraphQLWithSizeFallback({
+            graphqlUrl,
+            referer: propertyUrl,
+            payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, getContext(), 0, size, activePropertySortValue),
+            proxyConfiguration,
+            userAgent,
+            requestedSize: propertyPageSize,
+            minimumSize: RETRY_MIN_PROPERTY_PAGE_SIZE,
+            operationLabel: 'PropertyReviewsQuery page 0',
+        });
+        propertyData = firstPropertyCall.data;
+        propertyPageSize = firstPropertyCall.usedSize;
+    } catch (error) {
+        log.warning('First property review query failed, retrying without sort value', {
+            message: error.message,
+        });
+        activePropertySortValue = undefined;
+        activeOverlaySortValue = undefined;
+        try {
+            const retryCall = await callGraphQLWithSizeFallback({
+                graphqlUrl,
+                referer: propertyUrl,
+                payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, getContext(), 0, size, undefined),
+                proxyConfiguration,
+                userAgent,
+                requestedSize: propertyPageSize,
+                minimumSize: RETRY_MIN_PROPERTY_PAGE_SIZE,
+                operationLabel: 'PropertyReviewsQuery retry without sort',
+            });
+            propertyData = retryCall.data;
+            propertyPageSize = retryCall.usedSize;
+        } catch (retryError) {
+            log.warning('Property review query failed after retry, using empty dataset', {
+                message: retryError.message,
+            });
+            propertyData = {};
+            propertyPageSize = PROPERTY_REVIEWS_MIN_PAGE_SIZE;
+        }
+    }
 
     const sortOptions = extractSortByOptions(propertyData);
     if (reviewSortKey && sortOptions.length) {
@@ -1247,7 +1488,7 @@ async function main() {
                 const sortedPropertyCall = await callGraphQLWithSizeFallback({
                     graphqlUrl,
                     referer: propertyUrl,
-                    payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, context, 0, size, activePropertySortValue),
+                    payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, getContext(), 0, size, activePropertySortValue),
                     proxyConfiguration,
                     userAgent,
                     requestedSize: propertyPageSize,
@@ -1285,16 +1526,24 @@ async function main() {
     }
 
     for (const review of propertyReviews) {
-        const enrichment = buildPropertyEnrichment(review);
-        if (enrichment?.review_id) {
-            propertyReviewIndex.set(enrichment.review_id, enrichment);
+        try {
+            const enrichment = buildPropertyEnrichment(review);
+            if (enrichment?.review_id) {
+                propertyReviewIndex.set(enrichment.review_id, enrichment);
+            }
+        } catch (itemError) {
+            log.warning('Skipped property review enrichment', { message: itemError.message });
         }
     }
 
     // Collect the first property page immediately so later overlay duplicates inherit the richer fields.
     for (const review of propertyReviews) {
-        const record = normalizePropertyReview(review, metadata);
-        collectRecord(record);
+        try {
+            const record = normalizePropertyReview(review, metadata);
+            collectRecord(record);
+        } catch (itemError) {
+            log.warning('Skipped property review normalization', { message: itemError.message });
+        }
     }
     await flushPendingBatch('property_page_0');
 
@@ -1312,7 +1561,7 @@ async function main() {
             const overlayCall = await callGraphQLWithSizeFallback({
                 graphqlUrl,
                 referer,
-                payloadBuilder: (size) => buildOverlayReviewsPayload(hotelId, context, pageIndex, size, activeOverlaySortValue),
+                payloadBuilder: (size) => buildOverlayReviewsPayload(hotelId, getContext(), pageIndex, size, activeOverlaySortValue),
                 proxyConfiguration,
                 userAgent,
                 requestedSize: overlayPageSize,
@@ -1336,7 +1585,7 @@ async function main() {
                 const zeroBasedOverlayCall = await callGraphQLWithSizeFallback({
                     graphqlUrl,
                     referer,
-                    payloadBuilder: (size) => buildOverlayReviewsPayload(hotelId, context, 0, size, activeOverlaySortValue),
+                    payloadBuilder: (size) => buildOverlayReviewsPayload(hotelId, getContext(), 0, size, activeOverlaySortValue),
                     proxyConfiguration,
                     userAgent,
                     requestedSize: overlayPageSize,
@@ -1371,8 +1620,13 @@ async function main() {
         }
 
         for (const review of overlayReviews) {
-            const record = normalizeOverlayReview(review, metadata, propertyReviewIndex.get(review.id));
-            collectRecord(record);
+            try {
+                const enrichment = propertyReviewIndex.get(review.id);
+                const record = normalizeOverlayReview(review, metadata, enrichment);
+                collectRecord(record);
+            } catch (itemError) {
+                log.warning('Skipped overlay review', { message: itemError.message });
+            }
         }
         await flushPendingBatch(`overlay_page_${pageIndex}`);
 
@@ -1393,7 +1647,7 @@ async function main() {
                 const pagedPropertyCall = await callGraphQLWithSizeFallback({
                     graphqlUrl,
                     referer: propertyUrl,
-                    payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, context, startIndex, size, activePropertySortValue),
+                    payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, getContext(), startIndex, size, activePropertySortValue),
                     proxyConfiguration,
                     userAgent,
                     requestedSize: propertyPageSize,
@@ -1420,13 +1674,17 @@ async function main() {
         if (!pagedPropertyReviews.length) break;
 
         for (const review of pagedPropertyReviews) {
-            const enrichment = buildPropertyEnrichment(review);
-            if (enrichment?.review_id) {
-                propertyReviewIndex.set(enrichment.review_id, enrichment);
-            }
+            try {
+                const enrichment = buildPropertyEnrichment(review);
+                if (enrichment?.review_id) {
+                    propertyReviewIndex.set(enrichment.review_id, enrichment);
+                }
 
-            const record = normalizePropertyReview(review, metadata);
-            collectRecord(record);
+                const record = normalizePropertyReview(review, metadata);
+                collectRecord(record);
+            } catch (itemError) {
+                log.warning('Skipped property review in pagination', { message: itemError.message });
+            }
         }
         await flushPendingBatch(`property_start_${startIndex}`);
 
@@ -1441,7 +1699,9 @@ async function main() {
         .slice(0, resultsWanted);
 
     if (!finalRecords.length) {
-        throw new Error('No reviews extracted. Verify the startUrl or hotelId points to an Expedia hotel page with reviews. If you see 429/rate-limit warnings, enable residential proxy in proxyConfiguration and retry.');
+        log.warning('No reviews extracted. Verify the startUrl or hotelId points to an Expedia hotel page with reviews. If you see 429/rate-limit warnings, enable residential proxy in proxyConfiguration and retry.');
+        await Actor.exit();
+        return;
     }
 
     await flushPendingBatch('final');

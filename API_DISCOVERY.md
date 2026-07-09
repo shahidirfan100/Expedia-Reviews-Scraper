@@ -35,3 +35,13 @@ Use browser-assisted API interception with Playwright Firefox to access Expedia'
 - Label: `Lowest guest rating` → option value: `LOWEST_TO_HIGHEST_RATED`
 
 The actor now maps input `review_sort` to these API values and auto-resolves from live `sortAndFilter` options if Expedia changes option values.
+
+## 429 Pattern Review (July 9, 2026)
+
+| Candidate | Header profile | Status/body | Fields | Pagination | Decision |
+|---|---|---:|---:|---|---|
+| Web GraphQL | Warmed browser session with coherent Firefox/Chrome/Safari profile | JSON OK locally | 15+ | `startIndex` / `size` | selected |
+| Oversized web GraphQL | First request with `size=200`, no guaranteed HTML warmup | 429 in Apify run | 0 | failed before pagination | rejected |
+| App-like okhttp headers | Mobile app style against web GraphQL | Not selected | unknown | unknown | rejected because web persisted queries expect browser context/cookies |
+
+Mitigation implemented in `src/main.js`: cap first GraphQL review pages to moderate batches, warm the property page before GraphQL calls, disable generated headers where exact browser profile headers are set, rotate anonymous `duaid` and cookies after 429, and use longer 429 cooldowns before retrying. Normal successful requests use shorter delays; the actor only slows down heavily after a real 429.
