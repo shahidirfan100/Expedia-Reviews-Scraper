@@ -21,8 +21,8 @@ const PROPERTY_REVIEWS_MAX_PAGE_SIZE = 20;
 const OVERLAY_REVIEWS_MAX_PAGE_SIZE = 20;
 const RETRY_MIN_PROPERTY_PAGE_SIZE = 5;
 const RETRY_MIN_OVERLAY_PAGE_SIZE = 5;
-const GRAPHQL_MIN_DELAY_MS = 2200;
-const GRAPHQL_MAX_DELAY_MS = 4500;
+const GRAPHQL_MIN_DELAY_MS = 900;
+const GRAPHQL_MAX_DELAY_MS = 1600;
 const MAX_GRAPHQL_ATTEMPTS_PER_SESSION = 1;
 
 const PROPERTY_REVIEWS_QUERY = {
@@ -267,6 +267,19 @@ function sleep(ms) {
 
 function randomDelay(minMs, maxMs) {
     return minMs + Math.floor(Math.random() * Math.max(1, maxMs - minMs));
+}
+
+function getRetryAfterMs(error) {
+    const retryAfter = error.response?.headers?.['retry-after'];
+    const value = Array.isArray(retryAfter) ? retryAfter[0] : retryAfter;
+    if (!value) return undefined;
+
+    const seconds = Number(value);
+    if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+
+    const dateMs = Date.parse(value);
+    if (!Number.isNaN(dateMs)) return Math.max(0, dateMs - Date.now());
+    return undefined;
 }
 
 function normalizeReviewSortInput(value) {
@@ -756,14 +769,14 @@ async function callGraphQLWithSizeFallback({
                 if (statusCode === 429) break;
 
                 if (size !== minimumSize) {
-                    await sleep(statusCode === 429 ? randomDelay(15000, 30000) : randomDelay(3000, 7000));
+                    await sleep(randomDelay(3000, 7000));
                 }
             }
         }
 
         const statusCode = lastError?.response?.statusCode || lastError?.statusCode;
         if (sessionAttempt === 0 && statusCode === 429) {
-            await sleep(randomDelay(30000, 60000));
+            await sleep(getRetryAfterMs(lastError) || randomDelay(20000, 35000));
             await rotateExpediaSession(proxyConfiguration, `${operationLabel} returned 429`);
             await warmUpExpediaSession({
                 propertyUrl: referer,
@@ -864,7 +877,7 @@ async function callGraphQL({ graphqlUrl, referer, payload, buildPayload, proxyCo
                 throw new Error('Unexpected GraphQL response shape');
             }
 
-            await sleep(randomDelay(300, 900));
+            await sleep(randomDelay(150, 350));
             return data;
         } catch (error) {
             lastError = error;
@@ -1208,7 +1221,7 @@ async function warmUpExpediaSession({ propertyUrl, referer, browserProfile, cook
         if (/Access Denied|captcha|robot|Pardon Our Interruption/i.test(body)) {
             log.warning('Expedia session warmup returned a block page');
         }
-        await sleep(randomDelay(500, 1200));
+        await sleep(randomDelay(250, 500));
     } catch (error) {
         log.warning('Expedia browser session warmup failed, continuing with GraphQL request', {
             message: error.message,
