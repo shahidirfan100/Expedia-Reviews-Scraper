@@ -56,6 +56,15 @@
         "Highest rating",
         "Lowest rating"
       ]
+    },
+    "proxyConfiguration": {
+      "title": "Proxy configuration",
+      "type": "object",
+      "description": "Optional. Disabled by default; enable Apify Proxy or enter custom proxy URLs only when needed.",
+      "editor": "proxy",
+      "default": {
+        "useApifyProxy": false
+      }
     }
   },
   "required": [],

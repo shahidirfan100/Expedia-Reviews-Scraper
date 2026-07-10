@@ -15,14 +15,15 @@ const BROWSER_PROFILES = [
     { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1', type: 'safari', os: 'ios', mobile: true },
 ];
 
-const PROPERTY_REVIEWS_MIN_PAGE_SIZE = 25;
+const PROPERTY_REVIEWS_MIN_PAGE_SIZE = 10;
 const OVERLAY_REVIEWS_MIN_PAGE_SIZE = 10;
-const PROPERTY_REVIEWS_MAX_PAGE_SIZE = 50;
-const OVERLAY_REVIEWS_MAX_PAGE_SIZE = 50;
+const PROPERTY_REVIEWS_MAX_PAGE_SIZE = 20;
+const OVERLAY_REVIEWS_MAX_PAGE_SIZE = 20;
 const RETRY_MIN_PROPERTY_PAGE_SIZE = 5;
 const RETRY_MIN_OVERLAY_PAGE_SIZE = 5;
-const GRAPHQL_MIN_DELAY_MS = 800;
-const GRAPHQL_MAX_DELAY_MS = 2200;
+const GRAPHQL_MIN_DELAY_MS = 2200;
+const GRAPHQL_MAX_DELAY_MS = 4500;
+const MAX_GRAPHQL_ATTEMPTS_PER_SESSION = 1;
 
 const PROPERTY_REVIEWS_QUERY = {
     operationName: 'PropertyReviewsQuery',
@@ -77,9 +78,17 @@ const MONTH_INDEX = {
 let sharedCookieJar;
 let activeBrowserProfile;
 let currentDuaId;
+let sharedProxyUrl;
 
 function randomProfile() {
     return BROWSER_PROFILES[Math.floor(Math.random() * BROWSER_PROFILES.length)];
+}
+
+function isProxyEnabled(proxyInput) {
+    return Boolean(
+        proxyInput?.useApifyProxy
+        || (Array.isArray(proxyInput?.proxyUrls) && proxyInput.proxyUrls.length),
+    );
 }
 
 function getBrowserHeaders(profile) {
@@ -98,6 +107,23 @@ function getBrowserHeaders(profile) {
         return {};
     }
     return {};
+}
+
+async function rotateExpediaSession(proxyConfiguration, reason) {
+    activeBrowserProfile = randomProfile();
+    currentDuaId = crypto.randomUUID();
+    sharedCookieJar = new CookieJar();
+    sharedProxyUrl = proxyConfiguration
+        ? await proxyConfiguration.newUrl(`expedia-${crypto.randomUUID().replace(/-/g, '')}`)
+        : undefined;
+
+    if (reason) {
+        log.warning('Rotated Expedia request session after a rate-limit response', {
+            reason,
+            profile: `${activeBrowserProfile.os}-${activeBrowserProfile.type}${activeBrowserProfile.mobile ? '-mobile' : ''}`,
+            usingProxy: Boolean(sharedProxyUrl),
+        });
+    }
 }
 
 async function getRuntimeInput() {
@@ -707,68 +733,64 @@ async function callGraphQLWithSizeFallback({
     ]);
 
     let lastError;
-    let sessionRotated = false;
-    for (const size of sizeSequence) {
-        try {
-            const data = await callGraphQL({
-                graphqlUrl,
-                referer,
-                buildPayload: () => payloadBuilder(size),
-                proxyConfiguration,
-                userAgent,
-            });
+    for (let sessionAttempt = 0; sessionAttempt < 2; sessionAttempt++) {
+        for (const size of sizeSequence) {
+            try {
+                const data = await callGraphQL({
+                    graphqlUrl,
+                    referer,
+                    buildPayload: () => payloadBuilder(size),
+                    proxyConfiguration,
+                    userAgent,
+                });
 
-            return { data, usedSize: size };
-        } catch (error) {
-            lastError = error;
-            const statusCode = error.response?.statusCode || error.statusCode;
-            const isRetryable = !statusCode || statusCode === 429 || (statusCode >= 500 && statusCode < 600);
-            if (!isRetryable) {
-                throw error;
-            }
+                return { data, usedSize: size };
+            } catch (error) {
+                lastError = error;
+                const statusCode = error.response?.statusCode || error.statusCode;
+                const isRetryable = !statusCode || statusCode === 429 || (statusCode >= 500 && statusCode < 600);
+                if (!isRetryable) throw error;
 
-            if (size === minimumSize) {
-                if (!sessionRotated) {
-                    // All sizes exhausted with retryable error — rotate session and retry once
-                    sessionRotated = true;
-                    currentDuaId = crypto.randomUUID();
-                    sharedCookieJar = new CookieJar();
-                    log.warning(`${operationLabel} rate limited across all sizes, rotating session duaid`, {
-                        statusCode,
-                        newDuaId: currentDuaId.slice(0, 8),
-                    });
-                    await sleep(randomDelay(30000, 60000));
-                    continue;
+                // A 429 is account/IP/session pressure, not a payload-size problem. Do not
+                // burn through smaller pages on the same blocked identity.
+                if (statusCode === 429) break;
+
+                if (size !== minimumSize) {
+                    await sleep(statusCode === 429 ? randomDelay(15000, 30000) : randomDelay(3000, 7000));
                 }
-                throw error;
             }
-
-            log.warning(`${operationLabel} request failed, retrying with smaller batch size`, {
-                statusCode,
-                previousSize: size,
-                nextSize: sizeSequence.find((candidate) => candidate < size) || minimumSize,
-            });
-
-            const fallbackDelay = statusCode === 429 ? randomDelay(20000, 45000) : randomDelay(5000, 10000);
-            await sleep(fallbackDelay);
         }
+
+        const statusCode = lastError?.response?.statusCode || lastError?.statusCode;
+        if (sessionAttempt === 0 && statusCode === 429) {
+            await sleep(randomDelay(30000, 60000));
+            await rotateExpediaSession(proxyConfiguration, `${operationLabel} returned 429`);
+            await warmUpExpediaSession({
+                propertyUrl: referer,
+                referer,
+                browserProfile: activeBrowserProfile,
+                cookieJar: sharedCookieJar,
+            });
+            continue;
+        }
+        break;
     }
 
     throw lastError;
 }
 
-async function callGraphQL({ graphqlUrl, referer, payload, buildPayload, proxyConfiguration, _userAgent, browserProfile, cookieJar } = {}) {
+async function callGraphQL({ graphqlUrl, referer, payload, buildPayload, proxyConfiguration: _proxyConfiguration, _userAgent, browserProfile, cookieJar } = {}) {
     let lastError;
-    let jar = cookieJar || sharedCookieJar;
+    const jar = cookieJar || sharedCookieJar;
     const activeProfile = browserProfile || activeBrowserProfile || randomProfile();
 
-    for (let attempt = 1; attempt <= 5; attempt++) {
+    for (let attempt = 1; attempt <= MAX_GRAPHQL_ATTEMPTS_PER_SESSION; attempt++) {
         const currentPayload = typeof buildPayload === 'function' ? buildPayload() : payload;
         if (!currentPayload) throw new Error('Failed to build GraphQL payload');
         const opName = currentPayload.operationName;
         try {
-            const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl() : undefined;
-            const attemptProfile = attempt > 1 ? randomProfile() : activeProfile;
+            const proxyUrl = sharedProxyUrl;
+            const attemptProfile = activeProfile;
             const attemptUserAgent = attemptProfile.ua;
             const operatingSystem = detectOperatingSystemFromUserAgent(attemptUserAgent);
 
@@ -855,27 +877,16 @@ async function callGraphQL({ graphqlUrl, referer, payload, buildPayload, proxyCo
                 message: error.message,
             };
 
-            if (attempt < 5 && !isHtmlBlock) {
-                log.warning('GraphQL request failed, retrying', details);
+            if (attempt < MAX_GRAPHQL_ATTEMPTS_PER_SESSION && !isHtmlBlock) {
+                log.warning('GraphQL request failed; retrying with the same session', details);
                 let baseDelayMs = 1000;
                 if (statusCode === 429) {
-                    baseDelayMs = 20000;
-                    currentDuaId = crypto.randomUUID();
-                    if (!cookieJar) {
-                        sharedCookieJar = new CookieJar();
-                        jar = sharedCookieJar;
-                    }
-                    log.info('Rotated anonymous Expedia session after rate limit', {
-                        operationName: opName,
-                        newDuaId: currentDuaId.slice(0, 8),
-                    });
+                    baseDelayMs = 15000;
                 }
                 else if (statusCode >= 500) baseDelayMs = 2000;
-                const jitterMs = randomDelay(3000, 12000);
-                const delayMs = Math.min(120000, baseDelayMs * 2 ** (attempt - 1) + jitterMs);
+                const jitterMs = randomDelay(2000, 7000);
+                const delayMs = Math.min(45000, baseDelayMs * 2 ** (attempt - 1) + jitterMs);
                 await sleep(delayMs);
-            } else {
-                log.error('GraphQL request failed after retries', details);
             }
         }
     }
@@ -1124,14 +1135,14 @@ function extractHotelNameFromHtml(html) {
     return undefined;
 }
 
-async function resolveHotelName({ propertyUrl, proxyConfiguration, userAgent, cookieJar, browserProfile }) {
+async function resolveHotelName({ propertyUrl, userAgent, cookieJar, browserProfile }) {
     const urlName = extractHotelNameFromUrl(propertyUrl);
     if (urlName && !isPlaceholderHotelName(urlName)) return urlName;
 
     try {
         const profile = browserProfile || activeBrowserProfile || randomProfile();
         const ua = userAgent || profile.ua;
-        const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl() : undefined;
+        const proxyUrl = sharedProxyUrl;
         const operatingSystem = detectOperatingSystemFromUserAgent(ua);
         const jar = cookieJar || sharedCookieJar;
         const response = await gotScraping({
@@ -1169,11 +1180,11 @@ async function resolveHotelName({ propertyUrl, proxyConfiguration, userAgent, co
     return urlName;
 }
 
-async function warmUpExpediaSession({ propertyUrl, referer, proxyConfiguration, browserProfile, cookieJar }) {
+async function warmUpExpediaSession({ propertyUrl, referer, browserProfile, cookieJar }) {
     const profile = browserProfile || activeBrowserProfile || randomProfile();
     const { ua } = profile;
     const jar = cookieJar || sharedCookieJar;
-    const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl() : undefined;
+    const proxyUrl = sharedProxyUrl;
 
     try {
         const response = await gotScraping({
@@ -1194,12 +1205,9 @@ async function warmUpExpediaSession({ propertyUrl, referer, proxyConfiguration, 
         });
 
         const body = String(response.body || '');
-        log.debug('Warmed Expedia browser session', {
-            statusCode: response.statusCode,
-            profile: `${profile.os}-${profile.type}${profile.mobile ? '-mobile' : ''}`,
-            bodyLength: body.length,
-            blocked: /Access Denied|captcha|robot|Pardon Our Interruption/i.test(body),
-        });
+        if (/Access Denied|captcha|robot|Pardon Our Interruption/i.test(body)) {
+            log.warning('Expedia session warmup returned a block page');
+        }
         await sleep(randomDelay(500, 1200));
     } catch (error) {
         log.warning('Expedia browser session warmup failed, continuing with GraphQL request', {
@@ -1330,15 +1338,8 @@ async function main() {
     const scrapedAt = new Date().toISOString();
     const referer = `${propertyUrl}?pwaDialog=product-reviews`;
     const graphqlUrl = new URL('/graphql', propertyUrl).toString();
-    activeBrowserProfile = randomProfile();
-    sharedCookieJar = new CookieJar();
-    const browserProfile = activeBrowserProfile;
-    const userAgent = browserProfile.ua;
-    currentDuaId = crypto.randomUUID();
-    const getContext = () => buildContext(currentDuaId);
-
     let proxyConfiguration;
-    if (proxyInput) {
+    if (isProxyEnabled(proxyInput)) {
         try {
             proxyConfiguration = await Actor.createProxyConfiguration(proxyInput);
         } catch (error) {
@@ -1348,17 +1349,20 @@ async function main() {
         }
     }
 
+    await rotateExpediaSession(proxyConfiguration);
+    const browserProfile = activeBrowserProfile;
+    const userAgent = browserProfile.ua;
+    const getContext = () => buildContext(currentDuaId);
+
     await warmUpExpediaSession({
         propertyUrl,
         referer,
-        proxyConfiguration,
         browserProfile,
         cookieJar: sharedCookieJar,
     });
 
     const hotelName = await resolveHotelName({
         propertyUrl,
-        proxyConfiguration,
         userAgent,
         cookieJar: sharedCookieJar,
         browserProfile,
@@ -1399,11 +1403,7 @@ async function main() {
         const batch = pendingBatch.splice(0, pendingBatch.length);
         await Dataset.pushData(batch);
         totalPushed += batch.length;
-        log.debug('Pushed review batch', {
-            source,
-            batchSize: batch.length,
-            totalPushed,
-        });
+        log.info('Saved review batch', { source, batchSize: batch.length, totalPushed });
     };
 
     const collectRecord = (record) => {
