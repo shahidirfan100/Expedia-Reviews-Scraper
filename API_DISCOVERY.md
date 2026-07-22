@@ -45,3 +45,19 @@ The actor now maps input `review_sort` to these API values and auto-resolves fro
 | App-like okhttp headers | Mobile app style against web GraphQL | Not selected | unknown | unknown | rejected because web persisted queries expect browser context/cookies |
 
 Mitigation implemented in `src/main.js`: cap first GraphQL review pages to moderate batches, warm the property page before GraphQL calls, disable generated headers where exact browser profile headers are set, rotate anonymous `duaid` and cookies after 429, and use longer 429 cooldowns before retrying. Normal successful requests use shorter delays; the actor only slows down heavily after a real 429.
+
+## Residential Proxy Warmup Review (July 22, 2026)
+
+| Candidate | Header profile | Status/body | Fields | Pagination | Decision |
+|---|---|---:|---:|---|---|
+| Homepage + reviews dialog only | iOS Safari navigation warmup | Intermittent 429 challenge on Apify residential sessions | 0 when challenged | no | rejected as the only warmup target |
+| Homepage + plain hotel detail, then reviews dialog fallback | iOS Safari navigation warmup | More resilient because a stable hotel detail page can validate the session before review data calls | 15+ | yes | selected |
+| Challenge cookies after 429 | Any profile | `wildcard-challenge-handler` session | 0 | no | rejected and discarded immediately |
+
+Implementation notes:
+- A 429 warmup response with `wildcard-challenge-handler` is treated as a poisoned session. Its cookies are not reused.
+- Residential proxy runs rotate bounded proxy sessions before data requests. Direct sessions fail fast with a proxy recommendation.
+- Residential proxy exhaustion is reported as a failed run, not a successful run with an empty dataset.
+- Normal logs intentionally avoid response bodies, endpoint details, app headers, cookies, and device IDs.
+- Warmup now rotates labeled iOS Safari variants across fresh sessions: standard iOS headers, Firefox transport with the same iOS headers, cache-control navigation headers, and Firefox transport with cache-control navigation headers.
+- `impit` clients are keyed by both proxy URL and transport browser so a fallback profile cannot accidentally reuse the first profile's client.
