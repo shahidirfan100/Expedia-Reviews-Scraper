@@ -63,7 +63,10 @@
       "description": "Optional. Disabled by default; enable Apify Proxy or enter custom proxy URLs only when needed.",
       "editor": "proxy",
       "default": {
-        "useApifyProxy": false
+        "useApifyProxy": true,
+        "apifyProxyGroups": [
+          "RESIDENTIAL"
+        ]
       }
     }
   },

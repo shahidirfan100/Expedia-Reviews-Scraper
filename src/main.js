@@ -90,13 +90,12 @@ async function rotateExpediaSession(proxyConfiguration, reason) {
     currentDuaId = crypto.randomUUID();
     activeSessionState = undefined;
     sharedProxyUrl = proxyConfiguration
-        ? await proxyConfiguration.newUrl(`expedia-${crypto.randomUUID().replace(/-/g, '')}`)
+        ? await proxyConfiguration.newUrl(`expedia_${crypto.randomUUID().replace(/-/g, '')}`)
         : undefined;
 
     if (reason) {
         log.warning('Rotated Expedia request session after a rate-limit response', {
             reason,
-            profile: 'ios-safari-navigation-warmup',
             usingProxy: Boolean(sharedProxyUrl),
         });
     }
@@ -350,6 +349,10 @@ function ciDeepGet(obj, path) {
 function safeJsonParse(value) {
     if (typeof value !== 'string') return value;
     try { return JSON.parse(value); } catch { return value; }
+}
+
+function isExpectedBlockingError(error) {
+    return Boolean(error?.isExpectedBlocking);
 }
 
 function sleep(ms) {
@@ -870,14 +873,14 @@ async function callGraphQL({ referer, payload, buildPayload, proxyConfiguration 
 
     for (let attempt = 1; attempt <= MAX_GRAPHQL_ATTEMPTS_PER_SESSION; attempt++) {
         const currentPayload = typeof buildPayload === 'function' ? buildPayload() : payload;
-        if (!currentPayload) throw new Error('Failed to build GraphQL payload');
+        if (!currentPayload) throw new Error('Failed to build Expedia data request payload');
         const opName = currentPayload.operationName;
         try {
             if (!activeSessionState) {
                 activeSessionState = await ensureWarmExpediaSession({
                     referer,
                     proxyConfiguration,
-                    reason: 'GraphQL requested a fresh Expedia session',
+                    reason: 'Data request needed a fresh Expedia session',
                 });
             }
 
@@ -1269,7 +1272,7 @@ async function resolveHotelName({ propertyUrl }) {
 async function warmUpExpediaSession({ referer } = {}) {
     const targetUrl = referer || HOME_URL;
     const proxyUrl = sharedProxyUrl;
-    log.info('Expedia warmup homepage request starting');
+    log.debug('Expedia warmup homepage request starting');
 
     const homeResponse = await makeImpitRequest({
         url: HOME_URL,
@@ -1286,7 +1289,7 @@ async function warmUpExpediaSession({ referer } = {}) {
     let detailAppInfo;
 
     try {
-        log.info('Expedia warmup property/reviews request starting');
+        log.debug('Expedia warmup property/reviews request starting');
         const detailResponse = await makeImpitRequest({
             url: targetUrl,
             method: 'GET',
@@ -1355,7 +1358,8 @@ async function warmUpExpediaSession({ referer } = {}) {
 
 async function ensureWarmExpediaSession({ referer, proxyConfiguration, reason, maxAttempts = 2 }) {
     let lastError;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const effectiveMaxAttempts = proxyConfiguration ? Math.max(maxAttempts, 4) : maxAttempts;
+    for (let attempt = 1; attempt <= effectiveMaxAttempts; attempt++) {
         try {
             if (attempt > 1 || reason) {
                 await rotateExpediaSession(proxyConfiguration, reason || 'Expedia warmup retry');
@@ -1364,14 +1368,25 @@ async function ensureWarmExpediaSession({ referer, proxyConfiguration, reason, m
         } catch (error) {
             lastError = error;
             const statusCode = error.statusCode || error.response?.statusCode;
-            if (statusCode !== 429 || attempt === maxAttempts) break;
-            log.warning('Expedia warmup produced a challenge session; rotating before GraphQL', {
+            if (statusCode !== 429 || attempt === effectiveMaxAttempts) break;
+            log.warning('Expedia warmup produced a challenge session; rotating session before data requests', {
                 attempt,
-                maxAttempts,
-                message: error.message,
+                maxAttempts: effectiveMaxAttempts,
             });
         }
     }
+
+    const statusCode = lastError?.statusCode || lastError?.response?.statusCode;
+    if (statusCode === 429) {
+        const message = proxyConfiguration
+            ? `Expedia returned challenge sessions after ${effectiveMaxAttempts} warmup attempts. Try a fresh residential proxy session or rerun shortly.`
+            : 'Expedia challenged the direct session. Enable residential proxy in proxyConfiguration and rerun.';
+        const error = new Error(message);
+        error.statusCode = 429;
+        error.isExpectedBlocking = true;
+        throw error;
+    }
+
     throw lastError;
 }
 
@@ -1583,17 +1598,17 @@ async function main() {
     let propertyData;
     try {
         const firstPropertyCall = await callGraphQLWithSizeFallback({
-            graphqlUrl,
             referer: propertyUrl,
             payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, getContext(), 0, size, activePropertySortValue),
             proxyConfiguration,
             requestedSize: propertyPageSize,
             minimumSize: RETRY_MIN_PROPERTY_PAGE_SIZE,
-            operationLabel: 'PropertyReviewsQuery page 0',
+            operationLabel: 'Initial review request',
         });
         propertyData = firstPropertyCall.data;
         propertyPageSize = firstPropertyCall.usedSize;
     } catch (error) {
+        if (isExpectedBlockingError(error)) throw error;
         log.warning('First property review query failed, retrying without sort value', {
             message: error.message,
         });
@@ -1601,17 +1616,17 @@ async function main() {
         activeOverlaySortValue = undefined;
         try {
             const retryCall = await callGraphQLWithSizeFallback({
-                graphqlUrl,
                 referer: propertyUrl,
                 payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, getContext(), 0, size, undefined),
                 proxyConfiguration,
                 requestedSize: propertyPageSize,
                 minimumSize: RETRY_MIN_PROPERTY_PAGE_SIZE,
-                operationLabel: 'PropertyReviewsQuery retry without sort',
+                operationLabel: 'Initial review retry',
             });
             propertyData = retryCall.data;
             propertyPageSize = retryCall.usedSize;
         } catch (retryError) {
+            if (isExpectedBlockingError(retryError)) throw retryError;
             log.warning('Property review query failed after retry, using empty dataset', {
                 message: retryError.message,
             });
@@ -1636,13 +1651,12 @@ async function main() {
 
             try {
                 const sortedPropertyCall = await callGraphQLWithSizeFallback({
-                    graphqlUrl,
                     referer: propertyUrl,
                     payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, getContext(), 0, size, activePropertySortValue),
                     proxyConfiguration,
                     requestedSize: propertyPageSize,
                     minimumSize: RETRY_MIN_PROPERTY_PAGE_SIZE,
-                    operationLabel: 'PropertyReviewsQuery sorted page 0',
+                    operationLabel: 'Sorted review request',
                 });
                 propertyData = sortedPropertyCall.data;
                 propertyPageSize = sortedPropertyCall.usedSize;
@@ -1708,13 +1722,12 @@ async function main() {
 
         try {
             const overlayCall = await callGraphQLWithSizeFallback({
-                graphqlUrl,
                 referer,
                 payloadBuilder: (size) => buildOverlayReviewsPayload(hotelId, getContext(), pageIndex, size, activeOverlaySortValue),
                 proxyConfiguration,
                 requestedSize: overlayPageSize,
                 minimumSize: RETRY_MIN_OVERLAY_PAGE_SIZE,
-                operationLabel: `OverlayReviewsQuery page ${pageIndex}`,
+                operationLabel: `Review page ${pageIndex}`,
             });
             overlayData = overlayCall.data;
             overlayPageSize = overlayCall.usedSize;
@@ -1731,13 +1744,12 @@ async function main() {
         if (!overlayReviews.length && pageIndex === 1) {
             try {
                 const zeroBasedOverlayCall = await callGraphQLWithSizeFallback({
-                    graphqlUrl,
                     referer,
                     payloadBuilder: (size) => buildOverlayReviewsPayload(hotelId, getContext(), 0, size, activeOverlaySortValue),
                     proxyConfiguration,
                     requestedSize: overlayPageSize,
                     minimumSize: RETRY_MIN_OVERLAY_PAGE_SIZE,
-                    operationLabel: 'OverlayReviewsQuery page 0',
+                    operationLabel: 'Review page fallback',
                 });
                 overlayReviews = extractOverlayReviews(zeroBasedOverlayCall.data);
                 overlayPageSize = zeroBasedOverlayCall.usedSize;
@@ -1792,13 +1804,12 @@ async function main() {
         if (!(startIndex === 0 && firstPropertyReviews.length)) {
             try {
                 const pagedPropertyCall = await callGraphQLWithSizeFallback({
-                    graphqlUrl,
                     referer: propertyUrl,
                     payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, getContext(), startIndex, size, activePropertySortValue),
                     proxyConfiguration,
                     requestedSize: propertyPageSize,
                     minimumSize: RETRY_MIN_PROPERTY_PAGE_SIZE,
-                    operationLabel: `PropertyReviewsQuery startIndex ${startIndex}`,
+                    operationLabel: `Review fallback page ${Math.floor(startIndex / propertyPageSize) + 1}`,
                 });
                 pagedPropertyData = pagedPropertyCall.data;
                 propertyPageSize = pagedPropertyCall.usedSize;
@@ -1865,6 +1876,12 @@ try {
     await main();
     await Actor.exit();
 } catch (error) {
-    log.exception(error, 'Actor failed');
-    await Actor.fail(error.message);
+    if (error?.isExpectedBlocking) {
+        log.error(error.message);
+        await Actor.setStatusMessage(error.message);
+        await Actor.exit();
+    } else {
+        log.exception(error, 'Actor failed');
+        await Actor.fail(error.message);
+    }
 }
