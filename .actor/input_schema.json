@@ -60,14 +60,12 @@
     "proxyConfiguration": {
       "title": "Proxy configuration",
       "type": "object",
-      "description": "Optional. Disabled by default; enable Apify Proxy or enter custom proxy URLs only when needed.",
+      "description": "Apify proxy is recommended. The actor auto-heals by trying multiple proxy strategies, including residential fallback.",
       "editor": "proxy",
       "default": {
         "useApifyProxy": true,
-        "apifyProxyCountry": "US",
-        "apifyProxyGroups": [
-          "RESIDENTIAL"
-        ]
+        "apifyProxyGroups": ["RESIDENTIAL"],
+        "apifyProxyCountry": "US"
       }
     }
   },
