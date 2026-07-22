@@ -1,19 +1,18 @@
 import { readFile } from 'node:fs/promises';
 
 import { Actor, log } from 'apify';
-import { Dataset, gotScraping } from 'crawlee';
-import { CookieJar } from 'tough-cookie';
+import { Dataset } from 'crawlee';
+import { Impit } from 'impit';
 
 await Actor.init();
 
-const BROWSER_PROFILES = [
-    { ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0', type: 'firefox', os: 'windows', mobile: false },
-    { ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15.7; rv:147.0) Gecko/20100101 Firefox/147.0', type: 'firefox', os: 'macos', mobile: false },
-    { ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36', type: 'chrome', os: 'windows', mobile: false },
-    { ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36', type: 'chrome', os: 'macos', mobile: false },
-    { ua: 'Mozilla/5.0 (Linux; Android 15; SM-S938B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36', type: 'chrome', os: 'android', mobile: true },
-    { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1', type: 'safari', os: 'ios', mobile: true },
-];
+const HOME_URL = 'https://www.expedia.com/';
+const GRAPHQL_URL = 'https://www.expedia.com/graphql';
+const BROWSER_PROFILE = {
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1',
+};
+const REVIEWS_DETAIL_PAGE_ID_FALLBACK = 'page.Hotel-Information,U,10';
+const REVIEWS_DETAIL_CLIENT_INFO_FALLBACK = 'shopping-pwa,unknown,us-east-1';
 
 const PROPERTY_REVIEWS_MIN_PAGE_SIZE = 10;
 const OVERLAY_REVIEWS_MIN_PAGE_SIZE = 10;
@@ -75,14 +74,10 @@ const MONTH_INDEX = {
     dec: '12',
 };
 
-let sharedCookieJar;
-let activeBrowserProfile;
+const impitInstances = new Map();
+let activeSessionState;
 let currentDuaId;
 let sharedProxyUrl;
-
-function randomProfile() {
-    return BROWSER_PROFILES[Math.floor(Math.random() * BROWSER_PROFILES.length)];
-}
 
 function isProxyEnabled(proxyInput) {
     return Boolean(
@@ -91,28 +86,9 @@ function isProxyEnabled(proxyInput) {
     );
 }
 
-function getBrowserHeaders(profile) {
-    if (profile.type === 'chrome') {
-        let platform;
-        if (profile.os === 'macos') platform = 'macOS';
-        else if (profile.os === 'android') platform = 'Android';
-        else platform = 'Windows';
-        return {
-            'sec-ch-ua': '"Chromium";v="134", "Google Chrome";v="134", "Not:A-Brand";v="24"',
-            'sec-ch-ua-mobile': profile.mobile ? '?1' : '?0',
-            'sec-ch-ua-platform': `"${platform}"`,
-        };
-    }
-    if (profile.type === 'safari') {
-        return {};
-    }
-    return {};
-}
-
 async function rotateExpediaSession(proxyConfiguration, reason) {
-    activeBrowserProfile = randomProfile();
     currentDuaId = crypto.randomUUID();
-    sharedCookieJar = new CookieJar();
+    activeSessionState = undefined;
     sharedProxyUrl = proxyConfiguration
         ? await proxyConfiguration.newUrl(`expedia-${crypto.randomUUID().replace(/-/g, '')}`)
         : undefined;
@@ -120,76 +96,193 @@ async function rotateExpediaSession(proxyConfiguration, reason) {
     if (reason) {
         log.warning('Rotated Expedia request session after a rate-limit response', {
             reason,
-            profile: `${activeBrowserProfile.os}-${activeBrowserProfile.type}${activeBrowserProfile.mobile ? '-mobile' : ''}`,
+            profile: 'ios-safari-navigation-warmup',
             usingProxy: Boolean(sharedProxyUrl),
         });
     }
 }
 
+function getImpit(proxyUrl) {
+    const key = proxyUrl || '__direct__';
+    if (impitInstances.has(key)) return impitInstances.get(key);
+    const impit = new Impit({
+        browser: 'chrome',
+        ignoreTlsErrors: true,
+        ...(proxyUrl && { proxyUrl }),
+    });
+    impitInstances.set(key, impit);
+    return impit;
+}
+
+async function makeImpitRequest({ url, method = 'GET', headers, body, proxyUrl, timeout = 60_000 }) {
+    const impit = getImpit(proxyUrl);
+    const init = {
+        method,
+        headers,
+        signal: AbortSignal.timeout(timeout),
+    };
+    if (body !== undefined) init.body = body;
+    const response = await impit.fetch(url, init);
+    const bodyText = await response.text().catch(() => '');
+    return {
+        statusCode: response.status,
+        headers: response.headers,
+        body: bodyText,
+    };
+}
+
 async function getRuntimeInput() {
+    const schemaFallbacks = await loadInputSchemaFallbacks();
     const actorInput = (await Actor.getInput()) || {};
-    if (Object.keys(actorInput).length) return actorInput;
+    if (Object.keys(actorInput).length) return { ...schemaFallbacks, ...actorInput };
 
     try {
         const localInput = JSON.parse(await readFile(new URL('../INPUT.json', import.meta.url), 'utf8'));
         if (localInput && typeof localInput === 'object' && Object.keys(localInput).length) {
             log.info('Actor.getInput() returned empty input, using local INPUT.json fallback');
-            return localInput;
+            return { ...schemaFallbacks, ...localInput };
         }
     } catch (error) {
         log.debug('Local INPUT.json fallback unavailable', { message: error.message });
     }
 
-    return actorInput;
-}
-
-function detectOperatingSystemFromUserAgent(userAgent) {
-    if (/Mac OS X/i.test(userAgent)) return 'macos';
-    if (/Linux/i.test(userAgent)) return 'linux';
-    return 'windows';
-}
-
-function buildBrowserLikeHeaders({
-    requestUrl,
-    referer,
-    userAgent,
-    accept,
-    contentType,
-    operationName,
-    browserProfile,
-    navigation = false,
-}) {
-    const { origin } = new URL(requestUrl);
-    const headers = {
-        accept,
-        'accept-language': 'en-US,en;q=0.9',
-        'cache-control': 'no-cache',
-        pragma: 'no-cache',
-        referer,
-        'user-agent': userAgent,
-    };
-
-    if (navigation) {
-        headers.priority = 'u=0, i';
-        headers['sec-fetch-dest'] = 'document';
-        headers['sec-fetch-mode'] = 'navigate';
-        headers['sec-fetch-site'] = 'same-origin';
-        headers['sec-fetch-user'] = '?1';
-        headers['upgrade-insecure-requests'] = '1';
-        if (browserProfile) Object.assign(headers, getBrowserHeaders(browserProfile));
-    } else {
-        headers.priority = 'u=1, i';
-        headers['client-info'] = 'expedia-web/1.0.0';
-        headers['content-type'] = contentType;
-        headers.origin = origin;
-        headers['sec-fetch-dest'] = 'empty';
-        headers['sec-fetch-mode'] = 'cors';
-        headers['sec-fetch-site'] = 'same-origin';
-        if (operationName) headers['x-apollo-operation-name'] = operationName;
-        if (browserProfile) Object.assign(headers, getBrowserHeaders(browserProfile));
+    if (Object.keys(schemaFallbacks).length) {
+        log.info('Using input_schema.json defaults because Actor input and INPUT.json were empty.');
+        return schemaFallbacks;
     }
 
-    return headers;
+    return {};
+}
+
+function extractSchemaFallbacks(schema) {
+    const properties = schema?.properties;
+    if (!properties || typeof properties !== 'object') return {};
+    const fallbackInput = {};
+    for (const [key, config] of Object.entries(properties)) {
+        if (!config || typeof config !== 'object') continue;
+        if (Object.hasOwn(config, 'default')) fallbackInput[key] = config.default;
+        else if (Object.hasOwn(config, 'prefill')) fallbackInput[key] = config.prefill;
+    }
+    return fallbackInput;
+}
+
+async function loadInputSchemaFallbacks() {
+    try {
+        const raw = await readFile(new URL('../.actor/input_schema.json', import.meta.url), 'utf8');
+        return extractSchemaFallbacks(JSON.parse(raw));
+    } catch (error) {
+        log.debug('input_schema.json fallback unavailable', { message: error.message });
+        return {};
+    }
+}
+
+function buildBootstrapHeaders({ referer } = {}) {
+    return {
+        'user-agent': BROWSER_PROFILE.userAgent,
+        accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'accept-language': 'en-US,en;q=0.9',
+        'sec-fetch-site': referer ? 'same-origin' : 'none',
+        'sec-fetch-mode': 'navigate',
+        'sec-fetch-user': '?1',
+        'sec-fetch-dest': 'document',
+        'client-info': 'domain-redirect:true',
+        ...(referer ? { referer } : {}),
+    };
+}
+
+function extractCookiesFromHeaders(headers) {
+    if (!headers) return undefined;
+    const rawSetCookie = [];
+    try {
+        if (typeof headers.getSetCookie === 'function') {
+            rawSetCookie.push(...headers.getSetCookie());
+        }
+        if (!rawSetCookie.length && typeof headers.forEach === 'function') {
+            headers.forEach((value, key) => {
+                if (String(key).toLowerCase() === 'set-cookie') rawSetCookie.push(value);
+            });
+        }
+        if (!rawSetCookie.length && typeof headers === 'object') {
+            const raw = headers['set-cookie'] || headers['Set-Cookie'];
+            if (Array.isArray(raw)) rawSetCookie.push(...raw);
+            else if (typeof raw === 'string') rawSetCookie.push(raw);
+        }
+    } catch {
+        // Ignore malformed header containers.
+    }
+    const cookieParts = rawSetCookie.map((cookie) => cleanText(String(cookie).split(';')[0])).filter(Boolean);
+    return cookieParts.length ? cookieParts.join('; ') : undefined;
+}
+
+function mergeCookieHeaders(existing, fresh) {
+    if (!fresh) return existing;
+    if (!existing) return fresh;
+    const existingParts = existing.split(';').map((cookie) => cookie.trim()).filter(Boolean);
+    const freshParts = fresh.split(';').map((cookie) => cookie.trim()).filter(Boolean);
+    const keys = new Set(existingParts.map((cookie) => cookie.split('=')[0]));
+    for (const part of freshParts) {
+        const key = part.split('=')[0];
+        if (keys.has(key)) {
+            const index = existingParts.findIndex((cookie) => cookie.startsWith(`${key}=`));
+            if (index !== -1) existingParts[index] = part;
+        } else {
+            existingParts.push(part);
+            keys.add(key);
+        }
+    }
+    return existingParts.join('; ');
+}
+
+function getCookieValue(cookieHeader, name) {
+    const target = cleanText(name);
+    if (!cookieHeader || !target) return undefined;
+    const parts = String(cookieHeader).split(';').map((part) => part.trim()).filter(Boolean);
+    for (const part of parts) {
+        const eqIndex = part.indexOf('=');
+        if (eqIndex === -1) continue;
+        if (part.slice(0, eqIndex) === target) return part.slice(eqIndex + 1);
+    }
+    return undefined;
+}
+
+function getHeaderValue(headers, name) {
+    if (!headers) return undefined;
+    if (typeof headers.get === 'function') return cleanText(headers.get(name));
+    return cleanText(headers[name] || headers[name.toLowerCase()]);
+}
+
+function normalizeReviewsPageId(value) {
+    const pageId = cleanText(value);
+    if (pageId && pageId !== 'wildcard-challenge-handler' && /^page\./.test(pageId)) return pageId;
+    return REVIEWS_DETAIL_PAGE_ID_FALLBACK;
+}
+
+function buildClientInfo(appInfo) {
+    const raw = cleanText(appInfo);
+    if (!raw || /captcha|challenge/i.test(raw)) return REVIEWS_DETAIL_CLIENT_INFO_FALLBACK;
+    const parts = raw.split(',').map((part) => cleanText(part)).filter(Boolean);
+    if (parts.length >= 3) return parts.slice(0, 3).join(',');
+    if (parts.length >= 2) return `${parts[0]},${parts[1]},us-east-1`;
+    return REVIEWS_DETAIL_CLIENT_INFO_FALLBACK;
+}
+
+function buildGraphqlHeaders({ referer, cookieHeader, duaid, clientInfo, pageId, operationName }) {
+    return {
+        'user-agent': BROWSER_PROFILE.userAgent,
+        accept: 'application/json, text/plain, */*',
+        'accept-language': 'en-US,en;q=0.9',
+        'content-type': 'application/json',
+        'client-info': clientInfo,
+        'device-user-agent-id': duaid,
+        'x-page-id': pageId,
+        origin: 'https://www.expedia.com',
+        referer,
+        ...(operationName ? { 'x-apollo-operation-name': operationName } : {}),
+        ...(cookieHeader ? { cookie: cookieHeader } : {}),
+        'sec-fetch-dest': 'empty',
+        'sec-fetch-mode': 'cors',
+        'sec-fetch-site': 'same-origin',
+    };
 }
 
 function compactObject(value) {
@@ -267,19 +360,6 @@ function sleep(ms) {
 
 function randomDelay(minMs, maxMs) {
     return minMs + Math.floor(Math.random() * Math.max(1, maxMs - minMs));
-}
-
-function getRetryAfterMs(error) {
-    const retryAfter = error.response?.headers?.['retry-after'];
-    const value = Array.isArray(retryAfter) ? retryAfter[0] : retryAfter;
-    if (!value) return undefined;
-
-    const seconds = Number(value);
-    if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
-
-    const dateMs = Date.parse(value);
-    if (!Number.isNaN(dateMs)) return Math.max(0, dateMs - Date.now());
-    return undefined;
 }
 
 function normalizeReviewSortInput(value) {
@@ -619,14 +699,14 @@ function extractTravelerIdentity(value) {
     return { traveler_name: cleaned };
 }
 
-function buildContext(duaid, browserProfile = activeBrowserProfile) {
+function buildContext(duaid) {
     return {
         siteId: 1,
         locale: 'en_US',
         eapid: 0,
         tpid: 1,
         currency: 'USD',
-        device: { type: browserProfile?.mobile ? 'MOBILE_PHONE' : 'DESKTOP' },
+        device: { type: 'DESKTOP' },
         identity: {
             duaid,
             authState: 'ANONYMOUS',
@@ -730,11 +810,9 @@ function buildOverlayReviewsPayload(propertyId, context, pageIndex, size, sortBy
 }
 
 async function callGraphQLWithSizeFallback({
-    graphqlUrl,
     referer,
     payloadBuilder,
     proxyConfiguration,
-    userAgent,
     requestedSize,
     minimumSize,
     operationLabel,
@@ -750,11 +828,9 @@ async function callGraphQLWithSizeFallback({
         for (const size of sizeSequence) {
             try {
                 const data = await callGraphQL({
-                    graphqlUrl,
                     referer,
                     buildPayload: () => payloadBuilder(size),
                     proxyConfiguration,
-                    userAgent,
                 });
 
                 return { data, usedSize: size };
@@ -776,13 +852,10 @@ async function callGraphQLWithSizeFallback({
 
         const statusCode = lastError?.response?.statusCode || lastError?.statusCode;
         if (sessionAttempt === 0 && statusCode === 429) {
-            await sleep(getRetryAfterMs(lastError) || randomDelay(20000, 35000));
-            await rotateExpediaSession(proxyConfiguration, `${operationLabel} returned 429`);
-            await warmUpExpediaSession({
-                propertyUrl: referer,
+            await ensureWarmExpediaSession({
                 referer,
-                browserProfile: activeBrowserProfile,
-                cookieJar: sharedCookieJar,
+                proxyConfiguration,
+                reason: `${operationLabel} returned 429`,
             });
             continue;
         }
@@ -792,49 +865,61 @@ async function callGraphQLWithSizeFallback({
     throw lastError;
 }
 
-async function callGraphQL({ graphqlUrl, referer, payload, buildPayload, proxyConfiguration: _proxyConfiguration, _userAgent, browserProfile, cookieJar } = {}) {
+async function callGraphQL({ referer, payload, buildPayload, proxyConfiguration } = {}) {
     let lastError;
-    const jar = cookieJar || sharedCookieJar;
-    const activeProfile = browserProfile || activeBrowserProfile || randomProfile();
 
     for (let attempt = 1; attempt <= MAX_GRAPHQL_ATTEMPTS_PER_SESSION; attempt++) {
         const currentPayload = typeof buildPayload === 'function' ? buildPayload() : payload;
         if (!currentPayload) throw new Error('Failed to build GraphQL payload');
         const opName = currentPayload.operationName;
         try {
-            const proxyUrl = sharedProxyUrl;
-            const attemptProfile = activeProfile;
-            const attemptUserAgent = attemptProfile.ua;
-            const operatingSystem = detectOperatingSystemFromUserAgent(attemptUserAgent);
-
-            const genOptions = {
-                browsers: [{ name: ({ firefox: 'firefox', safari: 'safari' })[attemptProfile.type] || 'chrome', minVersion: 120, maxVersion: 135 }],
-                devices: [attemptProfile.mobile ? 'mobile' : 'desktop'],
-                locales: ['en-US'],
-                operatingSystems: [operatingSystem],
-            };
-            await sleep(randomDelay(GRAPHQL_MIN_DELAY_MS, GRAPHQL_MAX_DELAY_MS));
-            const response = await gotScraping({
-                url: graphqlUrl,
-                method: 'POST',
-                headers: buildBrowserLikeHeaders({
-                    requestUrl: graphqlUrl,
+            if (!activeSessionState) {
+                activeSessionState = await ensureWarmExpediaSession({
                     referer,
-                    userAgent: attemptUserAgent,
-                    accept: '*/*',
-                    contentType: 'application/json',
+                    proxyConfiguration,
+                    reason: 'GraphQL requested a fresh Expedia session',
+                });
+            }
+
+            const requestPayload = structuredClone(currentPayload);
+            if (requestPayload?.variables?.context?.identity) {
+                requestPayload.variables.context.identity.duaid = activeSessionState.duaid;
+            }
+
+            await sleep(randomDelay(GRAPHQL_MIN_DELAY_MS, GRAPHQL_MAX_DELAY_MS));
+            const response = await makeImpitRequest({
+                url: GRAPHQL_URL,
+                method: 'POST',
+                headers: buildGraphqlHeaders({
+                    referer,
+                    cookieHeader: activeSessionState.cookieHeader,
+                    duaid: activeSessionState.duaid,
+                    clientInfo: activeSessionState.clientInfo,
+                    pageId: activeSessionState.pageId,
                     operationName: opName,
-                    browserProfile: attemptProfile,
                 }),
-                headerGeneratorOptions: genOptions,
-                cookieJar: jar,
-                json: [currentPayload],
-                responseType: 'json',
-                proxyUrl,
-                retry: { limit: 0 },
-                useHeaderGenerator: false,
-                timeout: { request: 60000 },
+                body: JSON.stringify([requestPayload]),
+                proxyUrl: activeSessionState.proxyUrl,
+                timeout: 60_000,
             });
+
+            const newCookies = extractCookiesFromHeaders(response.headers);
+            if (newCookies) {
+                activeSessionState.cookieHeader = mergeCookieHeaders(activeSessionState.cookieHeader, newCookies);
+            }
+
+            if (response.statusCode === 429) {
+                const pageId = getHeaderValue(response.headers, 'x-page-id');
+                const error = new Error(`Expedia data request returned 429${pageId === 'wildcard-challenge-handler' ? ' from a challenge session' : ''}`);
+                error.statusCode = 429;
+                throw error;
+            }
+
+            if (response.statusCode < 200 || response.statusCode >= 300) {
+                const error = new Error(`Expedia data request returned HTTP ${response.statusCode}`);
+                error.statusCode = response.statusCode;
+                throw error;
+            }
 
             const body = safeJsonParse(response.body);
             if (typeof body === 'string') {
@@ -856,12 +941,12 @@ async function callGraphQL({ graphqlUrl, referer, payload, buildPayload, proxyCo
             }
 
             if (!result || typeof result !== 'object') {
-                throw new Error('Unexpected GraphQL response shape');
+                throw new Error('Unexpected Expedia data response shape');
             }
 
             const apiCode = Number(result.code);
             if (Number.isFinite(apiCode) && apiCode >= 400) {
-                const reason = cleanText(result.message || result.error) || 'GraphQL request rejected';
+                const reason = cleanText(result.message || result.error) || 'Expedia data request rejected';
                 const apiError = new Error(`${reason} (code ${apiCode})`);
                 apiError.statusCode = apiCode;
                 throw apiError;
@@ -874,7 +959,7 @@ async function callGraphQL({ graphqlUrl, referer, payload, buildPayload, proxyCo
 
             const data = ci(result, 'data');
             if (!data || typeof data !== 'object') {
-                throw new Error('Unexpected GraphQL response shape');
+                throw new Error('Unexpected Expedia data response shape');
             }
 
             await sleep(randomDelay(150, 350));
@@ -890,8 +975,12 @@ async function callGraphQL({ graphqlUrl, referer, payload, buildPayload, proxyCo
                 message: error.message,
             };
 
+            if (statusCode === 429) {
+                activeSessionState = undefined;
+            }
+
             if (attempt < MAX_GRAPHQL_ATTEMPTS_PER_SESSION && !isHtmlBlock) {
-                log.warning('GraphQL request failed; retrying with the same session', details);
+                log.warning('Expedia data request failed; retrying with the same session', details);
                 let baseDelayMs = 1000;
                 if (statusCode === 429) {
                     baseDelayMs = 15000;
@@ -1148,37 +1237,21 @@ function extractHotelNameFromHtml(html) {
     return undefined;
 }
 
-async function resolveHotelName({ propertyUrl, userAgent, cookieJar, browserProfile }) {
+async function resolveHotelName({ propertyUrl }) {
     const urlName = extractHotelNameFromUrl(propertyUrl);
     if (urlName && !isPlaceholderHotelName(urlName)) return urlName;
 
     try {
-        const profile = browserProfile || activeBrowserProfile || randomProfile();
-        const ua = userAgent || profile.ua;
-        const proxyUrl = sharedProxyUrl;
-        const operatingSystem = detectOperatingSystemFromUserAgent(ua);
-        const jar = cookieJar || sharedCookieJar;
-        const response = await gotScraping({
+        const session = activeSessionState || await warmUpExpediaSession({ referer: propertyUrl });
+        const response = await makeImpitRequest({
             url: propertyUrl,
-            headers: buildBrowserLikeHeaders({
-                requestUrl: propertyUrl,
-                referer: propertyUrl,
-                userAgent: ua,
-                accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-                navigation: true,
-                browserProfile: profile,
-            }),
-            headerGeneratorOptions: {
-                browsers: [{ name: ({ firefox: 'firefox', safari: 'safari' })[profile.type] || 'chrome', minVersion: 120, maxVersion: 135 }],
-                devices: [profile.mobile ? 'mobile' : 'desktop'],
-                locales: ['en-US'],
-                operatingSystems: [operatingSystem],
+            method: 'GET',
+            headers: {
+                ...buildBootstrapHeaders({ referer: HOME_URL }),
+                ...(session.cookieHeader ? { cookie: session.cookieHeader } : {}),
             },
-            cookieJar: jar,
-            proxyUrl,
-            retry: { limit: 0 },
-            useHeaderGenerator: false,
-            timeout: { request: 60000 },
+            proxyUrl: session.proxyUrl,
+            timeout: 30_000,
         });
 
         const resolvedName = extractHotelNameFromHtml(response.body);
@@ -1193,40 +1266,113 @@ async function resolveHotelName({ propertyUrl, userAgent, cookieJar, browserProf
     return urlName;
 }
 
-async function warmUpExpediaSession({ propertyUrl, referer, browserProfile, cookieJar }) {
-    const profile = browserProfile || activeBrowserProfile || randomProfile();
-    const { ua } = profile;
-    const jar = cookieJar || sharedCookieJar;
+async function warmUpExpediaSession({ referer } = {}) {
+    const targetUrl = referer || HOME_URL;
     const proxyUrl = sharedProxyUrl;
+    log.info('Expedia warmup homepage request starting');
+
+    const homeResponse = await makeImpitRequest({
+        url: HOME_URL,
+        method: 'GET',
+        headers: buildBootstrapHeaders(),
+        proxyUrl,
+        timeout: 30_000,
+    });
+    let cookieHeader = extractCookiesFromHeaders(homeResponse.headers);
+    let appInfo = getHeaderValue(homeResponse.headers, 'x-app-info') || '';
+    let pageId = getHeaderValue(homeResponse.headers, 'x-page-id');
+    let detailStatusCode;
+    let detailPageId;
+    let detailAppInfo;
 
     try {
-        const response = await gotScraping({
-            url: referer || propertyUrl,
-            headers: buildBrowserLikeHeaders({
-                requestUrl: propertyUrl,
-                referer: propertyUrl,
-                userAgent: ua,
-                accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-                navigation: true,
-                browserProfile: profile,
-            }),
-            cookieJar: jar,
+        log.info('Expedia warmup property/reviews request starting');
+        const detailResponse = await makeImpitRequest({
+            url: targetUrl,
+            method: 'GET',
+            headers: {
+                ...buildBootstrapHeaders({ referer: HOME_URL }),
+                ...(cookieHeader ? { cookie: cookieHeader } : {}),
+            },
             proxyUrl,
-            retry: { limit: 0 },
-            useHeaderGenerator: false,
-            timeout: { request: 60000 },
+            timeout: 30_000,
         });
+        detailStatusCode = detailResponse.statusCode;
+        detailPageId = getHeaderValue(detailResponse.headers, 'x-page-id');
+        detailAppInfo = getHeaderValue(detailResponse.headers, 'x-app-info');
 
-        const body = String(response.body || '');
-        if (/Access Denied|captcha|robot|Pardon Our Interruption/i.test(body)) {
-            log.warning('Expedia session warmup returned a block page');
+        if (detailResponse.statusCode === 429 && detailPageId === 'wildcard-challenge-handler') {
+            const error = new Error('Expedia warmup returned a 429 wildcard challenge session.');
+            error.statusCode = 429;
+            throw error;
         }
-        await sleep(randomDelay(250, 500));
+
+        if (detailResponse.statusCode >= 200 && detailResponse.statusCode < 400 && detailPageId !== 'wildcard-challenge-handler') {
+            cookieHeader = mergeCookieHeaders(cookieHeader, extractCookiesFromHeaders(detailResponse.headers));
+            pageId = detailPageId || pageId;
+            appInfo = detailAppInfo || appInfo;
+        }
     } catch (error) {
-        log.warning('Expedia browser session warmup failed, continuing with GraphQL request', {
+        if (error.statusCode === 429) throw error;
+        log.warning('Expedia property/reviews warmup failed after homepage session', {
             message: error.message,
         });
     }
+
+    const duaid = getCookieValue(cookieHeader, 'DUAID')
+        || getCookieValue(cookieHeader, 'hav')
+        || crypto.randomUUID();
+
+    const isChallengeSession = (homeResponse.statusCode === 429 && getHeaderValue(homeResponse.headers, 'x-page-id') === 'wildcard-challenge-handler')
+        || (detailStatusCode === 429 && detailPageId === 'wildcard-challenge-handler');
+    const hasValidDetailWarmup = detailStatusCode >= 200 && detailStatusCode < 400 && detailPageId !== 'wildcard-challenge-handler';
+
+    log.info('Expedia warmup completed', {
+        homeStatusCode: homeResponse.statusCode,
+        detailStatusCode,
+        hasCookies: Boolean(cookieHeader),
+    });
+
+    if (isChallengeSession || !hasValidDetailWarmup) {
+        const error = new Error(`Expedia warmup did not produce a valid property/reviews session (status ${detailStatusCode || homeResponse.statusCode}, x-page-id ${detailPageId || pageId || 'missing'}).`);
+        error.statusCode = isChallengeSession ? 429 : (detailStatusCode || homeResponse.statusCode || 403);
+        throw error;
+    }
+
+    const sessionState = {
+        cookieHeader,
+        duaid,
+        clientInfo: buildClientInfo(appInfo),
+        pageId: normalizeReviewsPageId(pageId),
+        proxyUrl,
+        statusCode: detailStatusCode,
+    };
+    currentDuaId = duaid;
+    activeSessionState = sessionState;
+    await sleep(randomDelay(250, 500));
+    return sessionState;
+}
+
+async function ensureWarmExpediaSession({ referer, proxyConfiguration, reason, maxAttempts = 2 }) {
+    let lastError;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+            if (attempt > 1 || reason) {
+                await rotateExpediaSession(proxyConfiguration, reason || 'Expedia warmup retry');
+            }
+            return await warmUpExpediaSession({ referer });
+        } catch (error) {
+            lastError = error;
+            const statusCode = error.statusCode || error.response?.statusCode;
+            if (statusCode !== 429 || attempt === maxAttempts) break;
+            log.warning('Expedia warmup produced a challenge session; rotating before GraphQL', {
+                attempt,
+                maxAttempts,
+                message: error.message,
+            });
+        }
+    }
+    throw lastError;
 }
 
 function normalizeOverlayReview(overlayReview, metadata, enrichment = {}) {
@@ -1350,7 +1496,7 @@ async function main() {
         : buildFallbackPropertyUrl(hotelId);
     const scrapedAt = new Date().toISOString();
     const referer = `${propertyUrl}?pwaDialog=product-reviews`;
-    const graphqlUrl = new URL('/graphql', propertyUrl).toString();
+    const graphqlUrl = GRAPHQL_URL;
     let proxyConfiguration;
     if (isProxyEnabled(proxyInput)) {
         try {
@@ -1363,22 +1509,15 @@ async function main() {
     }
 
     await rotateExpediaSession(proxyConfiguration);
-    const browserProfile = activeBrowserProfile;
-    const userAgent = browserProfile.ua;
     const getContext = () => buildContext(currentDuaId);
 
-    await warmUpExpediaSession({
-        propertyUrl,
+    await ensureWarmExpediaSession({
         referer,
-        browserProfile,
-        cookieJar: sharedCookieJar,
+        proxyConfiguration,
     });
 
     const hotelName = await resolveHotelName({
         propertyUrl,
-        userAgent,
-        cookieJar: sharedCookieJar,
-        browserProfile,
     }) || extractHotelNameFromUrl(propertyUrl) || extractHotelNameFromUrl(normalizedStartUrl);
 
     log.info('Starting Expedia review extraction', {
@@ -1448,7 +1587,6 @@ async function main() {
             referer: propertyUrl,
             payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, getContext(), 0, size, activePropertySortValue),
             proxyConfiguration,
-            userAgent,
             requestedSize: propertyPageSize,
             minimumSize: RETRY_MIN_PROPERTY_PAGE_SIZE,
             operationLabel: 'PropertyReviewsQuery page 0',
@@ -1467,7 +1605,6 @@ async function main() {
                 referer: propertyUrl,
                 payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, getContext(), 0, size, undefined),
                 proxyConfiguration,
-                userAgent,
                 requestedSize: propertyPageSize,
                 minimumSize: RETRY_MIN_PROPERTY_PAGE_SIZE,
                 operationLabel: 'PropertyReviewsQuery retry without sort',
@@ -1503,7 +1640,6 @@ async function main() {
                     referer: propertyUrl,
                     payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, getContext(), 0, size, activePropertySortValue),
                     proxyConfiguration,
-                    userAgent,
                     requestedSize: propertyPageSize,
                     minimumSize: RETRY_MIN_PROPERTY_PAGE_SIZE,
                     operationLabel: 'PropertyReviewsQuery sorted page 0',
@@ -1576,7 +1712,6 @@ async function main() {
                 referer,
                 payloadBuilder: (size) => buildOverlayReviewsPayload(hotelId, getContext(), pageIndex, size, activeOverlaySortValue),
                 proxyConfiguration,
-                userAgent,
                 requestedSize: overlayPageSize,
                 minimumSize: RETRY_MIN_OVERLAY_PAGE_SIZE,
                 operationLabel: `OverlayReviewsQuery page ${pageIndex}`,
@@ -1600,7 +1735,6 @@ async function main() {
                     referer,
                     payloadBuilder: (size) => buildOverlayReviewsPayload(hotelId, getContext(), 0, size, activeOverlaySortValue),
                     proxyConfiguration,
-                    userAgent,
                     requestedSize: overlayPageSize,
                     minimumSize: RETRY_MIN_OVERLAY_PAGE_SIZE,
                     operationLabel: 'OverlayReviewsQuery page 0',
@@ -1662,7 +1796,6 @@ async function main() {
                     referer: propertyUrl,
                     payloadBuilder: (size) => buildPropertyReviewsPayload(hotelId, getContext(), startIndex, size, activePropertySortValue),
                     proxyConfiguration,
-                    userAgent,
                     requestedSize: propertyPageSize,
                     minimumSize: RETRY_MIN_PROPERTY_PAGE_SIZE,
                     operationLabel: `PropertyReviewsQuery startIndex ${startIndex}`,
