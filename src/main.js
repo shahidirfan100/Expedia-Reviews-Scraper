@@ -10,16 +10,9 @@ await Actor.init();
 const HOME_URL = 'https://www.expedia.com/';
 const GRAPHQL_URL = 'https://www.expedia.com/graphql';
 const WARMUP_PROFILES = [
-    {
-        name: 'ios18',
-        browser: 'ios18',
-        deviceType: 'MOBILE_PHONE',
-    },
-    {
-        name: 'chrome-desktop',
-        browser: 'chrome',
-        deviceType: 'DESKTOP',
-    },
+    { name: 'ios18', browser: 'ios18' },
+    { name: 'chrome142', browser: 'chrome142' },
+    { name: 'firefox144', browser: 'firefox144' },
 ];
 const REVIEWS_DETAIL_PAGE_ID_FALLBACK = 'page.Hotel-Information,U,10';
 const REVIEWS_DETAIL_CLIENT_INFO_FALLBACK = 'shopping-pwa,unknown,us-east-1';
@@ -113,8 +106,8 @@ async function rotateExpediaSession(proxyConfiguration, reason) {
     }
 }
 
-function getWarmupProfile(attempt = 1) {
-    return WARMUP_PROFILES[(Math.max(1, attempt) - 1) % WARMUP_PROFILES.length];
+function getWarmupProfile() {
+    return WARMUP_PROFILES[0];
 }
 
 function getImpit(proxyUrl, browser = 'chrome') {
@@ -140,7 +133,15 @@ async function makeImpitRequest({ url, method = 'GET', headers, body, proxyUrl, 
         signal: AbortSignal.timeout(timeout),
     };
     if (body !== undefined) init.body = body;
-    const response = await impit.fetch(url, init);
+    let response;
+    try {
+        response = await impit.fetch(url, init);
+    } catch (error) {
+        if (error.message?.includes('590') || error.message?.includes('Proxy rejected the CONNECT tunnel')) {
+            error.statusCode = 590;
+        }
+        throw error;
+    }
     const bodyText = await response.text().catch(() => '');
     const cookieHeader = await cookieJar.getCookieString(response.url || url);
     return {
@@ -197,11 +198,9 @@ async function loadInputSchemaFallbacks() {
 }
 
 function buildBootstrapHeaders({ referer } = {}) {
-    return {
-        'client-info': 'domain-redirect:true',
-        'x-shopping-product-line': 'lodging',
-        ...(referer ? { referer } : {}),
-    };
+    const headers = { 'client-info': 'domain-redirect:true' };
+    if (referer) headers.referer = referer;
+    return headers;
 }
 
 function getCookieValue(cookieHeader, name) {
@@ -238,17 +237,20 @@ function buildClientInfo(appInfo) {
 }
 
 function buildGraphqlHeaders({ referer, duaid, clientInfo, pageId, operationName }) {
-    return {
+    const headers = {
         'content-type': 'application/json',
         'client-info': clientInfo,
         'device-user-agent-id': duaid,
         'x-page-id': pageId,
-        'x-enable-apq': 'true',
-        'x-shopping-product-line': 'lodging',
         origin: 'https://www.expedia.com',
         referer,
+        'sec-fetch-dest': 'empty',
+        'sec-fetch-mode': 'cors',
+        'sec-fetch-site': 'same-origin',
+        accept: 'application/json, text/plain, */*',
         ...(operationName ? { 'x-apollo-operation-name': operationName } : {}),
     };
+    return headers;
 }
 
 function getRetryAfterMs(headers) {
@@ -1382,7 +1384,6 @@ async function warmUpExpediaSession({ referer, propertyUrl, profile = WARMUP_PRO
         pageId: normalizeReviewsPageId(pageId),
         proxyUrl,
         browser: profile.browser,
-        deviceType: profile.deviceType,
         statusCode: detailStatusCode,
     };
     currentDuaId = duaid;
@@ -1395,7 +1396,7 @@ async function ensureWarmExpediaSession({ referer, propertyUrl, proxyConfigurati
     let lastError;
     const effectiveMaxAttempts = maxAttempts || (proxyConfiguration ? PROXY_WARMUP_ATTEMPTS : DIRECT_WARMUP_ATTEMPTS);
     for (let attempt = 1; attempt <= effectiveMaxAttempts; attempt++) {
-        const profile = getWarmupProfile(attempt);
+        const profile = getWarmupProfile();
         try {
             if (attempt > 1 || reason) {
                 await rotateExpediaSession(proxyConfiguration, reason || 'Expedia warmup retry');
@@ -1410,8 +1411,14 @@ async function ensureWarmExpediaSession({ referer, propertyUrl, proxyConfigurati
         } catch (error) {
             lastError = error;
             const statusCode = error.statusCode || error.response?.statusCode;
-            if (statusCode !== 429 || attempt === effectiveMaxAttempts) break;
-            log.warning('Expedia warmup produced a challenge session; rotating session before data requests', {
+            if (statusCode === 590 && attempt === effectiveMaxAttempts && sharedProxyUrl) {
+                log.warning('Exhausted proxy warmup attempts with proxy errors, trying direct connection as fallback');
+                sharedProxyUrl = undefined;
+                return await warmUpExpediaSession({ referer, propertyUrl, profile });
+            }
+            if (statusCode !== 429 && statusCode !== 590) break;
+            if (attempt === effectiveMaxAttempts) break;
+            log.warning('Expedia warmup produced a challenge session or proxy error; rotating session before data requests', {
                 attempt,
                 maxAttempts: effectiveMaxAttempts,
                 profile: profile.name,
@@ -1421,12 +1428,12 @@ async function ensureWarmExpediaSession({ referer, propertyUrl, proxyConfigurati
     }
 
     const statusCode = lastError?.statusCode || lastError?.response?.statusCode;
-    if (statusCode === 429) {
+    if (statusCode === 429 || statusCode === 590) {
         const message = proxyConfiguration
             ? `Expedia returned challenge sessions after ${effectiveMaxAttempts} warmup attempts. Try a fresh residential proxy session or rerun shortly.`
             : 'Expedia challenged the direct session. Enable residential proxy in proxyConfiguration and rerun.';
         const error = new Error(message);
-        error.statusCode = 429;
+        error.statusCode = statusCode;
         error.isExpectedBlocking = true;
         error.shouldFailActor = Boolean(proxyConfiguration);
         throw error;
@@ -1569,7 +1576,7 @@ async function main() {
     }
 
     await rotateExpediaSession(proxyConfiguration);
-    const getContext = () => buildContext(currentDuaId, activeSessionState?.deviceType);
+    const getContext = () => buildContext(currentDuaId);
 
     await ensureWarmExpediaSession({
         referer,
