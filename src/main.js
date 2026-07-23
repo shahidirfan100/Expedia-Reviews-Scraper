@@ -10,8 +10,8 @@ await Actor.init();
 const HOME_URL = 'https://www.expedia.com/';
 const GRAPHQL_URL = 'https://www.expedia.com/graphql';
 const WARMUP_PROFILES = [
-    { name: 'ios18', browser: 'ios18' },
     { name: 'chrome142', browser: 'chrome142' },
+    { name: 'ios18', browser: 'ios18' },
     { name: 'firefox144', browser: 'firefox144' },
 ];
 const REVIEWS_DETAIL_PAGE_ID_FALLBACK = 'page.Hotel-Information,U,10';
@@ -106,8 +106,8 @@ async function rotateExpediaSession(proxyConfiguration, reason) {
     }
 }
 
-function getWarmupProfile() {
-    return WARMUP_PROFILES[0];
+function getWarmupProfile(attempt = 1) {
+    return WARMUP_PROFILES[(Math.max(1, attempt) - 1) % WARMUP_PROFILES.length];
 }
 
 function getImpit(proxyUrl, browser = 'chrome') {
@@ -1396,7 +1396,7 @@ async function ensureWarmExpediaSession({ referer, propertyUrl, proxyConfigurati
     let lastError;
     const effectiveMaxAttempts = maxAttempts || (proxyConfiguration ? PROXY_WARMUP_ATTEMPTS : DIRECT_WARMUP_ATTEMPTS);
     for (let attempt = 1; attempt <= effectiveMaxAttempts; attempt++) {
-        const profile = getWarmupProfile();
+        const profile = getWarmupProfile(attempt);
         try {
             if (attempt > 1 || reason) {
                 await rotateExpediaSession(proxyConfiguration, reason || 'Expedia warmup retry');
@@ -1411,27 +1411,28 @@ async function ensureWarmExpediaSession({ referer, propertyUrl, proxyConfigurati
         } catch (error) {
             lastError = error;
             const statusCode = error.statusCode || error.response?.statusCode;
-            if (statusCode === 590 && attempt === effectiveMaxAttempts && sharedProxyUrl) {
-                log.warning('Exhausted proxy warmup attempts with proxy errors, trying direct connection as fallback');
+            if ((statusCode === 590 || statusCode === 403) && attempt === effectiveMaxAttempts && sharedProxyUrl) {
+                log.warning('Exhausted proxy warmup attempts, trying direct connection as fallback');
                 sharedProxyUrl = undefined;
                 return await warmUpExpediaSession({ referer, propertyUrl, profile });
             }
-            if (statusCode !== 429 && statusCode !== 590) break;
+            if (statusCode !== 429 && statusCode !== 590 && statusCode !== 403) break;
             if (attempt === effectiveMaxAttempts) break;
-            log.warning('Expedia warmup produced a challenge session or proxy error; rotating session before data requests', {
+            log.warning('Expedia warmup retryable error; rotating session', {
                 attempt,
                 maxAttempts: effectiveMaxAttempts,
                 profile: profile.name,
+                statusCode,
             });
             await sleep(error.retryAfterMs || randomDelay(1000, 3000));
         }
     }
 
     const statusCode = lastError?.statusCode || lastError?.response?.statusCode;
-    if (statusCode === 429 || statusCode === 590) {
+    if (statusCode === 429 || statusCode === 590 || statusCode === 403) {
         const message = proxyConfiguration
-            ? `Expedia returned challenge sessions after ${effectiveMaxAttempts} warmup attempts. Try a fresh residential proxy session or rerun shortly.`
-            : 'Expedia challenged the direct session. Enable residential proxy in proxyConfiguration and rerun.';
+            ? `Expedia blocked the request after ${effectiveMaxAttempts} warmup attempts. Try a fresh residential proxy session or rerun shortly.`
+            : 'Expedia blocked the direct session. Enable residential proxy in proxyConfiguration and rerun.';
         const error = new Error(message);
         error.statusCode = statusCode;
         error.isExpectedBlocking = true;
