@@ -11,7 +11,7 @@ const HOME_URL = 'https://www.expedia.com/';
 const GRAPHQL_URL = 'https://www.expedia.com/graphql';
 const WARMUP_PROFILES = [
     { name: 'chrome142', browser: 'chrome142' },
-    { name: 'ios18', browser: 'ios18' },
+    { name: 'chrome131', browser: 'chrome131' },
     { name: 'firefox144', browser: 'firefox144' },
 ];
 const REVIEWS_DETAIL_PAGE_ID_FALLBACK = 'page.Hotel-Information,U,10';
@@ -198,7 +198,15 @@ async function loadInputSchemaFallbacks() {
 }
 
 function buildBootstrapHeaders({ referer } = {}) {
-    const headers = { 'client-info': 'domain-redirect:true' };
+    const headers = {
+        accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'accept-language': 'en-US,en;q=0.9',
+        'client-info': 'domain-redirect:true',
+        'sec-fetch-site': referer ? 'same-origin' : 'none',
+        'sec-fetch-mode': 'navigate',
+        'sec-fetch-user': '?1',
+        'sec-fetch-dest': 'document',
+    };
     if (referer) headers.referer = referer;
     return headers;
 }
@@ -236,19 +244,23 @@ function buildClientInfo(appInfo) {
     return REVIEWS_DETAIL_CLIENT_INFO_FALLBACK;
 }
 
-function buildGraphqlHeaders({ referer, duaid, clientInfo, pageId, operationName }) {
+function buildGraphqlHeaders({ referer, duaid, clientInfo, pageId, operationName, cookieHeader }) {
     const headers = {
+        accept: 'application/json, text/plain, */*',
+        'accept-language': 'en-US,en;q=0.9',
         'content-type': 'application/json',
         'client-info': clientInfo,
         'device-user-agent-id': duaid,
         'x-page-id': pageId,
+        'x-enable-apq': 'true',
+        'x-shopping-product-line': 'lodging',
         origin: 'https://www.expedia.com',
         referer,
         'sec-fetch-dest': 'empty',
         'sec-fetch-mode': 'cors',
         'sec-fetch-site': 'same-origin',
-        accept: 'application/json, text/plain, */*',
         ...(operationName ? { 'x-apollo-operation-name': operationName } : {}),
+        ...(cookieHeader ? { cookie: cookieHeader } : {}),
     };
     return headers;
 }
@@ -915,6 +927,7 @@ async function callGraphQL({ referer, payload, buildPayload, proxyConfiguration 
                     clientInfo: activeSessionState.clientInfo,
                     pageId: activeSessionState.pageId,
                     operationName: opName,
+                    cookieHeader: activeSessionState.cookieHeader,
                 }),
                 body: JSON.stringify([requestPayload]),
                 proxyUrl: activeSessionState.proxyUrl,
