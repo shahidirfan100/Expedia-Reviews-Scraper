@@ -1401,7 +1401,7 @@ async function ensureWarmExpediaSession({ referer, propertyUrl, proxyConfigurati
             if (attempt > 1 || reason) {
                 await rotateExpediaSession(proxyConfiguration, reason || 'Expedia warmup retry');
             }
-            log.info('Expedia warmup attempt', {
+            log.debug('Expedia warmup attempt', {
                 attempt,
                 maxAttempts: effectiveMaxAttempts,
                 profile: profile.name,
@@ -1418,7 +1418,7 @@ async function ensureWarmExpediaSession({ referer, propertyUrl, proxyConfigurati
             }
             if (statusCode !== 429 && statusCode !== 590 && statusCode !== 403) break;
             if (attempt === effectiveMaxAttempts) break;
-            log.warning('Expedia warmup retryable error; rotating session', {
+            log.debug('Expedia warmup retryable error; rotating session', {
                 attempt,
                 maxAttempts: effectiveMaxAttempts,
                 profile: profile.name,
@@ -1534,7 +1534,14 @@ async function main() {
         max_pages: maxPagesRaw = 8,
         review_sort: reviewSortRaw,
         proxyConfiguration: proxyInput,
+        serviceStatus,
     } = input;
+
+    if (serviceStatus === 'paused') {
+        log.info('Actor is paused per serviceStatus configuration. Failing immediately with zero compute cost.');
+        await Actor.fail('This Expedia Reviews Scraper is temporarily paused. Please try again later.');
+        return;
+    }
 
     const resultsWanted = Number.isFinite(+resultsWantedRaw) ? Math.max(1, Math.min(500, +resultsWantedRaw)) : 20;
     const maxPages = Number.isFinite(+maxPagesRaw) ? Math.max(1, Math.min(50, +maxPagesRaw)) : 8;

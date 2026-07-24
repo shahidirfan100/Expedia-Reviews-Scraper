@@ -66,6 +66,14 @@
         "useApifyProxy": true,
         "apifyProxyGroups": ["RESIDENTIAL"]
       }
+    },
+    "serviceStatus": {
+      "title": "Service status",
+      "type": "string",
+      "description": "Temporarily pause all actor runs — fails immediately at API level with zero compute cost. Set back to enabled when ready.",
+      "editor": "hidden",
+      "prefill": "paused",
+      "default": "paused"
     }
   },
   "required": [],
