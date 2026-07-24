@@ -1534,14 +1534,7 @@ async function main() {
         max_pages: maxPagesRaw = 8,
         review_sort: reviewSortRaw,
         proxyConfiguration: proxyInput,
-        serviceStatus,
     } = input;
-
-    if (serviceStatus === 'paused') {
-        log.info('Actor is paused per serviceStatus configuration. Failing immediately with zero compute cost.');
-        await Actor.fail('This Expedia Reviews Scraper is temporarily paused. Please try again later.');
-        return;
-    }
 
     const resultsWanted = Number.isFinite(+resultsWantedRaw) ? Math.max(1, Math.min(500, +resultsWantedRaw)) : 20;
     const maxPages = Number.isFinite(+maxPagesRaw) ? Math.max(1, Math.min(50, +maxPagesRaw)) : 8;
