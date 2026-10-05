@@ -7,14 +7,15 @@
     "startUrl": {
       "title": "Expedia hotel URL",
       "type": "string",
-      "description": "Hotel page URL (Hotel-Information page recommended).",
+      "description": "Hotel page URL (Hotel-Information page recommended). Used only when hotelId is not provided.",
       "editor": "textfield",
+      "default": "https://www.expedia.com/London-Hotels-London-Heathrow-Marriott-Hotel.h438504.Hotel-Information",
       "prefill": "https://www.expedia.com/London-Hotels-London-Heathrow-Marriott-Hotel.h438504.Hotel-Information"
     },
     "hotelId": {
       "title": "Expedia hotel ID",
       "type": "string",
-      "description": "Optional. Enter property ID directly (digits only), for example: 438504.",
+      "description": "Optional. Enter property ID directly (digits only), for example: 438504. Takes precedence over startUrl when provided.",
       "editor": "textfield"
     },
     "results_wanted": {
@@ -23,7 +24,6 @@
       "description": "Maximum number of review items to save.",
       "minimum": 1,
       "default": 20,
-      "prefill": 20,
       "editor": "number"
     },
     "max_pages": {
@@ -32,7 +32,6 @@
       "description": "Maximum number of Expedia review API pages to request.",
       "minimum": 1,
       "default": 8,
-      "prefill": 8,
       "editor": "number"
     },
     "review_sort": {
@@ -41,7 +40,6 @@
       "description": "Optional. Leave as default to use Expedia's default ordering and maximize raw review coverage.",
       "editor": "select",
       "default": "none",
-      "prefill": "none",
       "enum": [
         "none",
         "most_relevant",

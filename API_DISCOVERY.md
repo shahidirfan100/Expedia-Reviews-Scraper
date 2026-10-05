@@ -75,3 +75,23 @@ Implementation notes:
 - Every logical session rotation now also discards the impit client and its `CookieJar`, so a challenged identity cannot be reused with a new `duaid` or proxy URL.
 - Proxy warmup exhaustion gets a bounded two-attempt direct-session fallback; if it also fails, the actor reports blocking instead of returning a false empty success.
 - `impit`/`hyper_util` transport failures such as `tls handshake eof`, `UnexpectedEof`, connection resets, and proxy timeouts are treated as transient transport failures, not as permanent GraphQL or input failures. They rotate the session and proxy within the same bounded recovery budget. After the observed eight-attempt exhaustion, the proxy warmup budget is now twelve attempts with six documented-valid profiles; normal successful runs are unaffected.
+
+## Profile & Resilience Hardening (October 5, 2026)
+
+### impit version and browser-profile validation
+
+- The runtime dependency is `impit` `0.14.5`, confirmed as the latest stable release with `npm view impit version` at the time of this review.
+- Every profile the actor uses is validated at startup by constructing it against the installed impit build. A profile the installed version no longer supports is skipped with a debug log instead of crashing the run, so an impit upgrade cannot hard-fail the actor.
+- Candidate rotation order (newest first): `chrome142`, `chrome136`, `chrome131`, `chrome124`, `firefox144`, `firefox135`, `firefox133`. If none construct, the actor falls back to the generic `chrome` profile.
+- All impit runtime profile strings (`chrome*`, `firefox*`, `okhttp*`, `ios18`) construct successfully on `0.14.5`. A direct probe of every profile from a non-residential IP returned the same `wildcard-challenge-handler` response for each one, confirming the challenge is IP/reputation-based rather than profile-specific. Profile differences can only be validated on residential sessions; the confirmed working set remains the current Chrome/Firefox impersonations above. Mobile/app profiles (`okhttp*`, `ios18`) stay excluded from this desktop GraphQL flow.
+
+### Failure hardening
+
+- Search-mode isolation: runtime input applies only genuine schema `default` values, never `prefill` examples. A supplied `hotelId` is authoritative, so the schema's default `startUrl` cannot leak into an ID-only run and point the request at the wrong property page. This removes a production failure where a prefilled example URL was canonicalized with the caller's `hotelId`.
+- Data-request blocking: `403`, `429`, `590`, a wildcard-challenge marker on any status (including `200`), and transient transport failures now trigger bounded session/profile/proxy rotation with a fresh warmup. Exhausting the budget throws an expected-blocking error, so a blocked run fails instead of reporting success with an empty dataset.
+- Response-body reads: a reset or timeout while reading a response body is classified as a transient transport failure and retried instead of being treated as a permanent empty non-JSON response.
+- Verified locally after the change: a `startUrl` run returned 20 reviews, and a `hotelId`-only run for a different property resolved `https://www.expedia.com/Hotel-Information.h6538480.Hotel-Information` with no prefilled-URL bleed and returned matching reviews.
+
+### Persisted-query hash limitation (diagnosed)
+
+The persisted-query `sha256Hash` values for `PropertyReviewsQuery` and `PWAReviewsSortingAndFiltersRevampQuery` are not present in the served property-page HTML. A warmed fetch of the hotel detail page was searched for the two hashes, `sha256Hash`, `persistedQuery`, and both operation names; none were found. The hashes live in Expedia's JavaScript bundles, so the actor cannot rediscover them from a warmup response without speculative bundle parsing. If Expedia rotates an operation hash, the GraphQL call returns an error code that the actor logs clearly; the hash constants in `src/main.js` must then be refreshed from a live browser network capture. This is the only known request-pattern change that cannot be auto-healed without bundling a browser.

@@ -9,17 +9,22 @@ await Actor.init();
 
 const HOME_URL = 'https://www.expedia.com/';
 const GRAPHQL_URL = 'https://www.expedia.com/graphql';
-const WARMUP_PROFILES = [
-    { name: 'chrome142', browser: 'chrome142' },
-    { name: 'chrome136', browser: 'chrome136' },
-    { name: 'chrome131', browser: 'chrome131' },
-    { name: 'firefox144', browser: 'firefox144' },
-    { name: 'firefox135', browser: 'firefox135' },
-    { name: 'firefox133', browser: 'firefox133' },
+// Confirmed current Chrome/Firefox impersonation profiles, newest first. These are
+// validated against the installed impit version at runtime so an impit upgrade that
+// adds or removes a profile cannot crash the actor.
+const WARMUP_PROFILE_CANDIDATES = [
+    'chrome142',
+    'chrome136',
+    'chrome131',
+    'chrome124',
+    'firefox144',
+    'firefox135',
+    'firefox133',
 ];
 const REVIEWS_DETAIL_PAGE_ID_FALLBACK = 'page.Hotel-Information,U,10';
 const REVIEWS_DETAIL_CLIENT_INFO_FALLBACK = 'shopping-pwa,unknown,us-east-1';
 
+const MAX_REVIEW_SESSION_ATTEMPTS = 2;
 const PROPERTY_REVIEWS_MIN_PAGE_SIZE = 10;
 const OVERLAY_REVIEWS_MIN_PAGE_SIZE = 10;
 const PROPERTY_REVIEWS_MAX_PAGE_SIZE = 20;
@@ -86,6 +91,7 @@ const impitInstances = new Map();
 let activeSessionState;
 let currentDuaId;
 let sharedProxyUrl;
+let resolvedWarmupProfiles;
 
 function isProxyEnabled(proxyInput) {
     return Boolean(
@@ -112,8 +118,34 @@ async function rotateExpediaSession(proxyConfiguration, reason) {
     }
 }
 
+function getWarmupProfiles() {
+    if (resolvedWarmupProfiles) return resolvedWarmupProfiles;
+
+    const supported = [];
+    for (const browser of WARMUP_PROFILE_CANDIDATES) {
+        try {
+            // Constructing the profile validates that the installed impit build
+            // supports it. An unsupported value is skipped instead of crashing.
+            const probe = new Impit({ browser });
+            void probe;
+            supported.push({ name: browser, browser });
+        } catch (error) {
+            log.debug('Skipping impit browser profile unsupported by the installed impit version', {
+                browser,
+                message: error.message,
+            });
+        }
+    }
+
+    resolvedWarmupProfiles = supported.length
+        ? supported
+        : [{ name: 'chrome', browser: 'chrome' }];
+    return resolvedWarmupProfiles;
+}
+
 function getWarmupProfile(attempt = 1) {
-    return WARMUP_PROFILES[(Math.max(1, attempt) - 1) % WARMUP_PROFILES.length];
+    const profiles = getWarmupProfiles();
+    return profiles[(Math.max(1, attempt) - 1) % profiles.length];
 }
 
 function getImpit(proxyUrl, browser = 'chrome') {
@@ -143,7 +175,7 @@ async function makeImpitRequest({ url, method = 'GET', headers, body, proxyUrl, 
     try {
         response = await impit.fetch(url, init);
     } catch (error) {
-        if (error.message?.includes('590') || error.message?.includes('Proxy rejected the CONNECT tunnel')) {
+        if (/proxy rejected the connect tunnel|590/i.test(error.message || '')) {
             error.statusCode = 590;
         }
         if (isTransientTransportError(error)) {
@@ -152,7 +184,20 @@ async function makeImpitRequest({ url, method = 'GET', headers, body, proxyUrl, 
         }
         throw error;
     }
-    const bodyText = await response.text().catch(() => '');
+
+    let bodyText;
+    try {
+        bodyText = await response.text();
+    } catch (error) {
+        // A reset or timeout while reading the body is transient. Never misreport it
+        // as a permanent empty/non-JSON response that would be treated as final.
+        if (isTransientTransportError(error)) {
+            error.statusCode = 590;
+            error.isTransientTransport = true;
+        }
+        throw error;
+    }
+
     const cookieHeader = await cookieJar.getCookieString(response.url || url);
     return {
         statusCode: response.status,
@@ -191,8 +236,9 @@ function extractSchemaFallbacks(schema) {
     const fallbackInput = {};
     for (const [key, config] of Object.entries(properties)) {
         if (!config || typeof config !== 'object') continue;
+        // Only genuine runtime defaults are applied. A UI prefill is an example and
+        // must never be merged into a run or it can hijack the caller's search mode.
         if (Object.hasOwn(config, 'default')) fallbackInput[key] = config.default;
-        else if (Object.hasOwn(config, 'prefill')) fallbackInput[key] = config.prefill;
     }
     return fallbackInput;
 }
@@ -373,6 +419,20 @@ function isTransientTransportError(error) {
     ].filter(Boolean).join(' ');
 
     return /tls handshake eof|unexpected eof|connection reset|connection closed|failed to connect|proxy rejected the connect tunnel|timed out|timeout|hyper_util::client::legacy::error/i.test(message);
+}
+
+function isBlockingStatus(statusCode) {
+    return statusCode === 429 || statusCode === 403 || statusCode === 590;
+}
+
+function isRetryableStatus(statusCode) {
+    if (!statusCode) return true;
+    if (isBlockingStatus(statusCode)) return true;
+    return statusCode >= 500 && statusCode < 600;
+}
+
+function isChallengeResponse(headers) {
+    return getHeaderValue(headers, 'x-page-id') === 'wildcard-challenge-handler';
 }
 
 function sleep(ms) {
@@ -874,7 +934,7 @@ async function callGraphQLWithSizeFallback({
     ]);
 
     let lastError;
-    for (let sessionAttempt = 0; sessionAttempt < 2; sessionAttempt++) {
+    for (let sessionAttempt = 1; sessionAttempt <= MAX_REVIEW_SESSION_ATTEMPTS; sessionAttempt++) {
         for (const size of sizeSequence) {
             try {
                 const data = await callGraphQL({
@@ -887,12 +947,11 @@ async function callGraphQLWithSizeFallback({
             } catch (error) {
                 lastError = error;
                 const statusCode = error.response?.statusCode || error.statusCode;
-                const isRetryable = !statusCode || statusCode === 429 || (statusCode >= 500 && statusCode < 600);
-                if (!isRetryable) throw error;
+                if (!isRetryableStatus(statusCode) && !isTransientTransportError(error)) throw error;
 
-                // A 429 is account/IP/session pressure, not a payload-size problem. Do not
-                // burn through smaller pages on the same blocked identity.
-                if (statusCode === 429 || statusCode === 590 || isTransientTransportError(lastError)) break;
+                // A block or transport failure is an identity/IP problem, not a payload-size
+                // problem. Do not burn through smaller pages on the same blocked identity.
+                if (isBlockingStatus(statusCode) || isTransientTransportError(lastError)) break;
 
                 if (size !== minimumSize) {
                     await sleep(randomDelay(3000, 7000));
@@ -901,7 +960,8 @@ async function callGraphQLWithSizeFallback({
         }
 
         const statusCode = lastError?.response?.statusCode || lastError?.statusCode;
-        if (sessionAttempt === 0 && statusCode === 429) {
+        const shouldRotateSession = isRetryableStatus(statusCode) || isTransientTransportError(lastError);
+        if (sessionAttempt < MAX_REVIEW_SESSION_ATTEMPTS && shouldRotateSession) {
             if (lastError.retryAfterMs) {
                 log.warning('Expedia asked for a request backoff before session rotation', {
                     operationLabel,
@@ -909,10 +969,12 @@ async function callGraphQLWithSizeFallback({
                 });
                 await sleep(lastError.retryAfterMs);
             }
+            // Throws an expected-blocking error when the warmup budget is exhausted, so a
+            // blocked run fails instead of reporting success with an empty dataset.
             await ensureWarmExpediaSession({
                 referer,
                 proxyConfiguration,
-                reason: `${operationLabel} returned 429`,
+                reason: `${operationLabel} returned ${statusCode || 'a transport error'}`,
             });
             continue;
         }
@@ -962,9 +1024,18 @@ async function callGraphQL({ referer, payload, buildPayload, proxyConfiguration 
 
             activeSessionState.cookieHeader = response.cookieHeader || activeSessionState.cookieHeader;
 
+            // A challenge can arrive with a 200 status too, so detect it from the
+            // session marker header before trusting the status code.
+            if (isChallengeResponse(response.headers)) {
+                const error = new Error('Expedia data request was served a wildcard challenge session');
+                error.statusCode = response.statusCode >= 400 ? response.statusCode : 429;
+                error.isChallenge = true;
+                error.retryAfterMs = getRetryAfterMs(response.headers);
+                throw error;
+            }
+
             if (response.statusCode === 429) {
-                const pageId = getHeaderValue(response.headers, 'x-page-id');
-                const error = new Error(`Expedia data request returned 429${pageId === 'wildcard-challenge-handler' ? ' from a challenge session' : ''}`);
+                const error = new Error('Expedia data request returned 429');
                 error.statusCode = 429;
                 error.retryAfterMs = getRetryAfterMs(response.headers);
                 throw error;
@@ -1033,7 +1104,7 @@ async function callGraphQL({ referer, payload, buildPayload, proxyConfiguration 
                 message: error.message,
             };
 
-            if (statusCode === 429 || statusCode === 590 || isTransientTransportError(error)) {
+            if (isRetryableStatus(statusCode) || isTransientTransportError(error)) {
                 activeSessionState = undefined;
             }
 
@@ -1326,7 +1397,7 @@ async function resolveHotelName({ propertyUrl }) {
     return urlName;
 }
 
-async function warmUpExpediaSession({ referer, propertyUrl, profile = WARMUP_PROFILES[0] } = {}) {
+async function warmUpExpediaSession({ referer, propertyUrl, profile = getWarmupProfiles()[0] } = {}) {
     const targetUrls = uniqueValues([
         buildWarmupPropertyUrl(propertyUrl || referer),
         normalizeUrlInput(referer),
@@ -1634,17 +1705,23 @@ async function main() {
     let propertyPageSize = Math.max(PROPERTY_REVIEWS_MIN_PAGE_SIZE, Math.min(PROPERTY_REVIEWS_MAX_PAGE_SIZE, resultsWanted));
     let overlayPageSize = Math.max(OVERLAY_REVIEWS_MIN_PAGE_SIZE, Math.min(OVERLAY_REVIEWS_MAX_PAGE_SIZE, resultsWanted));
 
-    const normalizedStartUrl = normalizeUrlInput(startUrl);
+    const normalizedStartUrlInput = normalizeUrlInput(startUrl);
     const hotelIdFromInput = normalizeHotelIdInput(hotelIdInput);
-    const hotelIdFromUrl = normalizedStartUrl ? extractHotelIdFromUrl(normalizedStartUrl) : undefined;
+    const hotelIdFromUrl = normalizedStartUrlInput ? extractHotelIdFromUrl(normalizedStartUrlInput) : undefined;
     const hotelId = hotelIdFromInput || hotelIdFromUrl;
 
     if (!hotelId) {
         throw new Error('Missing required input: provide either startUrl or hotelId');
     }
 
-    if (hotelIdFromInput && normalizedStartUrl && hotelIdFromUrl && hotelIdFromInput !== hotelIdFromUrl) {
-        log.warning('Provided hotelId differs from ID detected in startUrl. Using provided hotelId.', {
+    // Search-mode isolation: a caller-supplied hotelId is authoritative. The input
+    // schema also injects a default startUrl, so the URL context is ignored for ID runs
+    // instead of letting the default (or a leftover prefill) URL leak into the request.
+    const useHotelIdMode = Boolean(hotelIdFromInput);
+    const normalizedStartUrl = useHotelIdMode ? undefined : normalizedStartUrlInput;
+
+    if (useHotelIdMode && normalizedStartUrlInput && hotelIdFromUrl && hotelIdFromInput !== hotelIdFromUrl) {
+        log.debug('Ignoring startUrl context because an explicit hotelId was supplied', {
             hotelIdInput: hotelIdFromInput,
             hotelIdFromUrl,
         });
@@ -1690,6 +1767,7 @@ async function main() {
         overlayPageSize,
         reviewSort: reviewSortTitle,
         usingProxy: Boolean(proxyConfiguration),
+        profiles: getWarmupProfiles().map((profile) => profile.name),
     });
 
     const metadata = {
@@ -1706,6 +1784,7 @@ async function main() {
     const pendingBatch = [];
     const pendingBatchIndexByReviewId = new Map();
     let totalPushed = 0;
+    let lastBlockingError;
     let firstPropertyReviews = [];
     let activePropertySortValue = REVIEW_SORT_OPTIONS[reviewSortKey]?.fallbackValue;
     let activeOverlaySortValue = activePropertySortValue;
@@ -1717,7 +1796,7 @@ async function main() {
         pendingBatchIndexByReviewId.clear();
         await Dataset.pushData(batch);
         totalPushed += batch.length;
-        log.info('Saved review batch', { source, batchSize: batch.length, totalPushed });
+        log.debug('Saved review batch', { source, batchSize: batch.length, totalPushed });
     };
 
     const collectRecord = (record) => {
@@ -1884,6 +1963,7 @@ async function main() {
             overlayData = overlayCall.data;
             overlayPageSize = overlayCall.usedSize;
         } catch (error) {
+            if (isExpectedBlockingError(error)) lastBlockingError = error;
             log.warning('Overlay review pagination failed, continuing with collected/property review data', {
                 pageIndex,
                 message: error.message,
@@ -1966,6 +2046,7 @@ async function main() {
                 pagedPropertyData = pagedPropertyCall.data;
                 propertyPageSize = pagedPropertyCall.usedSize;
             } catch (error) {
+                if (isExpectedBlockingError(error)) lastBlockingError = error;
                 log.warning('Property review pagination failed, returning the reviews collected so far', {
                     startIndex,
                     sortValue: activePropertySortValue || 'default',
@@ -2008,6 +2089,8 @@ async function main() {
         .slice(0, resultsWanted);
 
     if (!finalRecords.length) {
+        // A blocked empty run must fail instead of reporting a successful empty dataset.
+        if (lastBlockingError) throw lastBlockingError;
         log.warning('No reviews extracted. Verify the startUrl or hotelId points to an Expedia hotel page with reviews. If you see 429/rate-limit warnings, enable residential proxy in proxyConfiguration and retry.');
         await Actor.exit();
         return;

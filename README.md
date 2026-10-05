@@ -48,7 +48,7 @@ Use it to gather hotel review data from a single Expedia listing without manual 
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `startUrl` | String | No | Example Expedia hotel URL | Expedia hotel listing page. Hotel-Information URLs are recommended. |
+| `startUrl` | String | No | Example Expedia hotel URL | Expedia hotel listing page. Hotel-Information URLs are recommended. Ignored when `hotelId` is provided. |
 | `hotelId` | String | No | Empty | Expedia hotel ID. Use this when you don't want to provide a full URL. |
 | `results_wanted` | Integer | No | `20` | Maximum number of review records to save |
 | `max_pages` | Integer | No | `8` | Maximum number of review pages to request for the selected hotel |
@@ -211,7 +211,7 @@ Yes. Run the actor once per hotel URL or hotel ID. For larger workflows, schedul
 
 ### Do I need proxies?
 
-No. Proxies are disabled by default and small runs may work without them. For repeated runs, cloud runs, or larger collection jobs, proxy configuration can improve reliability.
+A residential Apify Proxy is configured by default for reliable cloud runs. You can switch to no proxy or provide your own proxy URLs in the proxy configuration field. Small runs may work without a proxy, but repeated runs and larger collection jobs are more reliable with residential proxies.
 
 ### What formats can I export?
 
