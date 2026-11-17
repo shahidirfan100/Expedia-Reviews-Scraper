@@ -1,4 +1,4 @@
-## What does Expedia Reviews Scraper do?
+﻿## What does Expedia Reviews Scraper do?
 
 Expedia Reviews Scraper collects guest reviews from Expedia hotel pages and turns them into clean, structured datasets for research, monitoring, and reporting. Provide an Expedia hotel URL or hotel ID, set your preferred review count and sort order, and the actor returns review text, ratings, stay dates, traveler details, sentiment labels, guest photos, and management responses when Expedia publishes them.
 
@@ -19,11 +19,11 @@ Use it to gather hotel review data from a single Expedia listing without manual 
 | `hotel_name` | String | Hotel name |
 | `review_id` | String | Unique review identifier when available |
 | `rating` | Number | Guest rating value |
-| `title` | String | Review headline |
+| `title` | String | Review headline when Expedia publishes one |
 | `review_text` | String | Main review body |
 | `published_date` | String | Date the review was published |
 | `stay_date` | String | Month or date of the guest stay |
-| `traveler_type` | String | Traveler category such as family, couple, or business traveler |
+| `traveler_type` | String | Traveler category such as family, couple, or business traveler, when shown |
 | `traveler_name` | String | Reviewer display name |
 | `traveler_location` | String | Reviewer location when shown |
 | `language` | String | Review language or locale |

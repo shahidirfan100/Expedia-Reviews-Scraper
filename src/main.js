@@ -212,18 +212,8 @@ async function getRuntimeInput() {
     const actorInput = (await Actor.getInput()) || {};
     if (Object.keys(actorInput).length) return { ...schemaFallbacks, ...actorInput };
 
-    try {
-        const localInput = JSON.parse(await readFile(new URL('../INPUT.json', import.meta.url), 'utf8'));
-        if (localInput && typeof localInput === 'object' && Object.keys(localInput).length) {
-            log.info('Actor.getInput() returned empty input, using local INPUT.json fallback');
-            return { ...schemaFallbacks, ...localInput };
-        }
-    } catch (error) {
-        log.debug('Local INPUT.json fallback unavailable', { message: error.message });
-    }
-
     if (Object.keys(schemaFallbacks).length) {
-        log.info('Using input_schema.json defaults because Actor input and INPUT.json were empty.');
+        log.info('Using input_schema.json defaults because Actor input was empty.');
         return schemaFallbacks;
     }
 

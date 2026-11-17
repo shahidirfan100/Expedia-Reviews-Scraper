@@ -80,7 +80,7 @@ Implementation notes:
 
 ### impit version and browser-profile validation
 
-- The runtime dependency is `impit` `0.14.5`, confirmed as the latest stable release with `npm view impit version` at the time of this review.
+- The runtime dependency is `impit` pinned to exactly `0.14.5`. That version is not the latest release; it is the newest version whose chrome fingerprint Expedia still serves (see the failure log below). `package-lock.json` is committed and the Dockerfile installs with `npm ci`, so a build cannot silently pick a newer impit.
 - Every profile the actor uses is validated at startup by constructing it against the installed impit build. A profile the installed version no longer supports is skipped with a debug log instead of crashing the run, so an impit upgrade cannot hard-fail the actor.
 - Candidate rotation order (newest first): `chrome142`, `chrome136`, `chrome131`, `chrome124`, `firefox144`, `firefox135`, `firefox133`. If none construct, the actor falls back to the generic `chrome` profile.
 - All impit runtime profile strings (`chrome*`, `firefox*`, `okhttp*`, `ios18`) construct successfully on `0.14.5`. A direct probe of every profile from a non-residential IP returned the same `wildcard-challenge-handler` response for each one, confirming the challenge is IP/reputation-based rather than profile-specific. Profile differences can only be validated on residential sessions; the confirmed working set remains the current Chrome/Firefox impersonations above. Mobile/app profiles (`okhttp*`, `ios18`) stay excluded from this desktop GraphQL flow.
@@ -93,5 +93,18 @@ Implementation notes:
 - Verified locally after the change: a `startUrl` run returned 20 reviews, and a `hotelId`-only run for a different property resolved `https://www.expedia.com/Hotel-Information.h6538480.Hotel-Information` with no prefilled-URL bleed and returned matching reviews.
 
 ### Persisted-query hash limitation (diagnosed)
-
 The persisted-query `sha256Hash` values for `PropertyReviewsQuery` and `PWAReviewsSortingAndFiltersRevampQuery` are not present in the served property-page HTML. A warmed fetch of the hotel detail page was searched for the two hashes, `sha256Hash`, `persistedQuery`, and both operation names; none were found. The hashes live in Expedia's JavaScript bundles, so the actor cannot rediscover them from a warmup response without speculative bundle parsing. If Expedia rotates an operation hash, the GraphQL call returns an error code that the actor logs clearly; the hash constants in `src/main.js` must then be refreshed from a live browser network capture. This is the only known request-pattern change that cannot be auto-healed without bundling a browser.
+
+## Failure Log
+
+### 2026-11-17: impit version drift caused a full anti-bot block
+
+| | |
+|---|---|
+| Symptom | Every warmup attempt returned 429. The chrome profile received a 246-byte page titled "Too Many Requests" ("Provisioned request rate has been exceeded") with no `x-page-id`; the firefox profile received the 113 KB wildcard challenge page. Direct, datacenter, and residential exits in US/GB/DE/CA/AU all failed. A real Chrome browser was shown the DataDome "Bot or Not" captcha. |
+| Cause | The Dockerfile ran `npm install` against `"impit": "^0.14.5"`, which resolved the newer `0.14.9`. Its chrome fingerprint is rejected by Expedia's edge. No code changed; the dependency range did. |
+| Proof | Same code, same residential proxy pool, same minute: `impit 0.14.5` chrome returned HTTP 200 (`x-page-id: Homepage,U,10`); `impit 0.14.9` chrome returned the 246-byte 429. Firefox fails on both versions. |
+| Fix | `impit` pinned to exactly `0.14.5`, `package-lock.json` committed, Dockerfile switched to `npm ci`. |
+| Verification | Local run saved 5 reviews (1512 available for hotel 438504). Cloud run `2gP7lCNfHy8VsYEzt` on build 1.0.1 succeeded with 20 unique reviews. |
+
+Chrome profiles remain the only working family; firefox profiles stay in the rotation as a fallback but are currently rejected by Expedia. If a future run starts failing after a dependency or image change, check the installed impit version first.
