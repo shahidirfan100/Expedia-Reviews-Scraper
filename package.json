@@ -4,17 +4,16 @@
   "description": "Extract guest reviews from Expedia hotel pages and save clean review datasets.",
   "type": "module",
   "dependencies": {
-    "apify": "^3.7.2",
-    "crawlee": "^3.16.0",
+    "apify": "^4.0.0",
+    "crawlee": "^4.0.0",
     "impit": "0.14.5",
-    "tough-cookie": "^6.0.0"
+    "tough-cookie": "^6.1.0"
   },
   "devDependencies": {
-    "@apify/eslint-config": "^2.0.0",
-    "eslint": "^9.29.0",
-    "eslint-config-prettier": "^10.1.5",
-    "prettier": "^3.5.3",
-    "vitest": "^4.1.0"
+    "@apify/eslint-config": "^2.0.6",
+    "eslint": "^9.39.5",
+    "eslint-config-prettier": "^10.1.9",
+    "prettier": "^3.10.2"
   },
   "scripts": {
     "start": "node src/main.js",
@@ -22,7 +21,7 @@
     "format:check": "prettier --check .",
     "lint": "eslint",
     "lint:fix": "eslint --fix",
-    "test": "echo \"No tests defined\""
+    "test": "node --test tests/"
   },
   "author": "Shahid Irfan",
   "license": "ISC"
