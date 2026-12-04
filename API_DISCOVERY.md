@@ -95,7 +95,104 @@ Implementation notes:
 ### Persisted-query hash limitation (diagnosed)
 The persisted-query `sha256Hash` values for `PropertyReviewsQuery` and `PWAReviewsSortingAndFiltersRevampQuery` are not present in the served property-page HTML. A warmed fetch of the hotel detail page was searched for the two hashes, `sha256Hash`, `persistedQuery`, and both operation names; none were found. The hashes live in Expedia's JavaScript bundles, so the actor cannot rediscover them from a warmup response without speculative bundle parsing. If Expedia rotates an operation hash, the GraphQL call returns an error code that the actor logs clearly; the hash constants in `src/main.js` must then be refreshed from a live browser network capture. This is the only known request-pattern change that cannot be auto-healed without bundling a browser.
 
+## Property Page Identity Validation (December 4, 2026)
+
+Expedia answers a hotel URL that does not exist with **HTTP 200 and the generic hotel listing page**, and its review API still returns reviews for the requested ID. The actor previously trusted the status code, so an invalid ID produced a green run whose records belonged to no real property.
+
+| Signal | Valid hotel 438504 | Invalid hotel 999999999 |
+|---|---|---|
+| Detail status | 200 | 200 |
+| `x-page-id` | `page.Hotels.Infosite.Information.Dateless,H,30` | `page.Hotels,H,10` |
+| Canonical link | `.../London-Heathrow-Marriott-Hotel.h438504.Hotel-Information` | `https://www.expedia.com/Hotels` |
+| Page title | Hotel name | `Hotels, Accommodation & Cheap Hotel Deals` |
+| `propertyInfo.id` | `438504` | `999999999` (echoes the request) |
+| `reviewInfo.summary.totalCount` | 1523 | 932 |
+| Reviews returned | Real guest reviews | Unrelated spam reviews |
+
+`propertyInfo.id` echoes whatever was requested, so it cannot validate the response. The **page canonical** is the reliable signal: it carries the served property ID. The actor now requires the warmup detail page canonical to contain the requested `.h<hotelId>` and fails with a clear input error when it does not. When no canonical link is present the check is skipped rather than guessing.
+
+## Warmup Time Budget (December 4, 2026)
+
+The warmup budget was counted in attempts only (`PROXY_WARMUP_ATTEMPTS = 12`). Each attempt issues two navigation requests plus a backoff, so a fully blocked proxy run could spend well over ten minutes before reporting anything, which outlasts the Apify Store health-test window.
+
+The budget is now also bounded by wall-clock time:
+
+| Bound | Value | Applies to |
+|---|---|---|
+| `WARMUP_DEADLINE_MS` | 150 s | Initial session acquisition |
+| `WARMUP_ROTATION_DEADLINE_MS` | 60 s | Mid-run session rotation after a data-request failure |
+| `WARMUP_REQUEST_TIMEOUT_MS` | 20 s | Each warmup navigation |
+| `WARMUP_MAX_SLEEP_MS` | 10 s | Any single warmup backoff, including `Retry-After` |
+
+A `Retry-After` header is honored but capped, and the loop stops as soon as the remaining budget cannot cover another attempt. The attempt count stays as the upper bound, so fast networks still use more attempts than slow ones.
+
+## Empty-Run Outcome (December 4, 2026)
+
+A run that collected nothing used to exit green with an empty dataset, which hid blocking and response-format changes from the operator. The final decision is now:
+
+| Condition | Outcome |
+|---|---|
+| A blocking error was recorded | Fail with that error |
+| No property review response was ever usable | Fail: review summary could not be read |
+| Property reports more than zero reviews, none extracted | Fail: response format may have changed |
+| Property reports zero reviews | Succeed with an empty dataset (genuine no-review property) |
+
+A blocked run without proxy also fails now instead of exiting green.
+
+## Cloud Verification Matrix (December 4, 2026)
+
+Build 1.0.5, account `just_martin`, actor `XNuCck0ibxtEQUvd5`, residential Apify Proxy.
+
+| Case | Input | Status | Items | Duration |
+|---|---|---|---:|---:|
+| Store health-test equivalent | `{}` (schema defaults) | SUCCEEDED | 20 | 15 s |
+| Small result set | `results_wanted: 5, max_pages: 1` | SUCCEEDED | 5 | 29 s |
+| Larger result set | `results_wanted: 50` | SUCCEEDED | 50 | 18 s |
+| Pagination depth | `results_wanted: 100` | SUCCEEDED | 100 | 68 s |
+| Sort by newest | `review_sort: most_recent, results_wanted: 20` | SUCCEEDED | 20 | 44 s |
+| Sort by lowest rating | `review_sort: lowest_rating, results_wanted: 20` | SUCCEEDED | 20 | 36 s |
+| ID-only search mode | `hotelId: 438504, results_wanted: 15` | SUCCEEDED | 15 | 40 s |
+| Invalid ID guard | `hotelId: 999999999` | FAILED | 0 | 15 s |
+
+Content checks on the exported datasets: 20 unique review IDs per sorted run, no record missing `review_id`, `review_text`, or `rating`. `most_recent` output was published-date descending (2026-12-01, 2026-11-15, 2026-11-07, 2026-10-31, 2026-10-30). `lowest_rating` output was rating ascending (all leading records rated 2). Default order is intentionally unsorted.
+
 ## Failure Log
+
+### 2026-12-04: sorted runs burned six sessions on a deterministic GraphQL error
+
+| | |
+|---|---|
+| Symptom | `review_sort: most_recent` took 173 s and `lowest_rating` 176 s while unsorted runs took 15 to 29 s. The run log showed six warmups for a single sort run. |
+| Cause | The overlay query `PWAReviewsSortingAndFiltersRevampQuery` rejects the supplied `sortBy` selection with `Exception while fetching data (/productReviewDetails)`. That error carries no HTTP status, and `isRetryableStatus(undefined)` returned `true`, so a permanent contract error was treated as a transport failure: three page sizes, two session attempts, each rotation paying a full warmup. |
+| Fix | GraphQL contract errors are flagged `isGraphqlError`, keep the page-size fallback, and never rotate the session. The overlay path then falls back to property pagination immediately. |
+| Verification | Same cloud build path after the fix: `most_recent` 44 s, `lowest_rating` 36 s, one warmup each, still 20 records with correct ordering. |
+
+### 2026-12-04: invalid hotel ID produced a green run with foreign reviews
+
+| | |
+|---|---|
+| Symptom | `hotelId: 999999999` finished `Succeeded` with 5 records, `hotel_name` "Hotels, Accommodation & Cheap Hotel Deals", and review text unrelated to any property ("hello", "t", a `${jndi:ldap://...}` probe string). |
+| Cause | A hotel URL that does not exist returns HTTP 200 with the generic listing page (`x-page-id: page.Hotels,H,10`, canonical `/Hotels`). The warmup accepted it, and the review API returned reviews for the requested ID, including a `propertyInfo.id` that echoed the request. |
+| Fix | The warmup detail page must have a canonical link containing the requested `.h<hotelId>`. A page that resolves anywhere else fails with an input error before any data request. |
+| Verification | `hotelId: 999999999` now fails in 36 s with zero dataset records; the valid 438504 run still saves 5 records in 18 s. |
+
+### 2026-12-04: warmup retry budget could outlast the run window
+
+| | |
+|---|---|
+| Symptom | Blocked proxy sessions spent many minutes in warmup: 12 attempts, each with two navigations and a backoff, plus an uncapped `Retry-After` wait. |
+| Cause | The retry budget was bounded only by attempt count, not by time. |
+| Fix | Added a 150 s warmup deadline, a 60 s mid-run rotation deadline, 20 s warmup request timeouts, and a 10 s cap on any single warmup backoff. |
+| Verification | `tests/limits.test.mjs` covers deadline and sleep clamping; a blocked direct run now fails inside the budget instead of running long. |
+
+### 2026-12-04: blocked and empty runs exited green
+
+| | |
+|---|---|
+| Symptom | A run that extracted nothing reported `Succeeded` with an empty dataset, including blocked direct sessions and a failed property query. |
+| Cause | The empty branch only re-threw a stored blocking error; every other empty outcome called `Actor.exit()`. `shouldFailActor` was also false for direct sessions. |
+| Fix | Empty runs now fail when no property response was usable or when Expedia reports reviews that could not be extracted. A genuinely review-less property still succeeds. Blocked runs always fail. |
+| Verification | Direct run without proxy fails with the proxy recommendation; the review-less path is the only remaining green-empty outcome. |
 
 ### 2026-11-17: impit version drift caused a full anti-bot block
 

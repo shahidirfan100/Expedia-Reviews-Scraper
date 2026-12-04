@@ -5,6 +5,8 @@ import { Dataset } from 'crawlee';
 import { Impit } from 'impit';
 import { CookieJar } from 'tough-cookie';
 
+import { boundedWarmupSleep, remainingWarmupMs, warmupDeadlineReached } from './limits.js';
+
 await Actor.init();
 
 const HOME_URL = 'https://www.expedia.com/';
@@ -36,6 +38,12 @@ const GRAPHQL_MAX_DELAY_MS = 1600;
 const MAX_GRAPHQL_ATTEMPTS_PER_SESSION = 1;
 const DIRECT_WARMUP_ATTEMPTS = 2;
 const PROXY_WARMUP_ATTEMPTS = 12;
+// Blocked Expedia sessions either recover within a couple of minutes or never will. The
+// attempt count alone is not a bound: 12 attempts of two 20s requests plus backoffs can
+// outlast the run window, so warmup is also bounded by wall-clock time.
+const WARMUP_DEADLINE_MS = 150_000;
+const WARMUP_ROTATION_DEADLINE_MS = 60_000;
+const WARMUP_REQUEST_TIMEOUT_MS = 20_000;
 
 const PROPERTY_REVIEWS_QUERY = {
     operationName: 'PropertyReviewsQuery',
@@ -950,7 +958,8 @@ async function callGraphQLWithSizeFallback({
         }
 
         const statusCode = lastError?.response?.statusCode || lastError?.statusCode;
-        const shouldRotateSession = isRetryableStatus(statusCode) || isTransientTransportError(lastError);
+        const shouldRotateSession = !lastError?.isGraphqlError
+            && (isRetryableStatus(statusCode) || isTransientTransportError(lastError));
         if (sessionAttempt < MAX_REVIEW_SESSION_ATTEMPTS && shouldRotateSession) {
             if (lastError.retryAfterMs) {
                 log.warning('Expedia asked for a request backoff before session rotation', {
@@ -965,6 +974,7 @@ async function callGraphQLWithSizeFallback({
                 referer,
                 proxyConfiguration,
                 reason: `${operationLabel} returned ${statusCode || 'a transport error'}`,
+                deadlineMs: WARMUP_ROTATION_DEADLINE_MS,
             });
             continue;
         }
@@ -1073,7 +1083,9 @@ async function callGraphQL({ referer, payload, buildPayload, proxyConfiguration 
 
             const gqlErrors = ci(result, 'errors');
             if (Array.isArray(gqlErrors) && gqlErrors.length) {
-                throw new Error(gqlErrors.map((entry) => entry.message).filter(Boolean).join('; '));
+                const error = new Error(gqlErrors.map((entry) => entry.message).filter(Boolean).join('; '));
+                error.isGraphqlError = true;
+                throw error;
             }
 
             const data = ci(result, 'data');
@@ -1094,7 +1106,7 @@ async function callGraphQL({ referer, payload, buildPayload, proxyConfiguration 
                 message: error.message,
             };
 
-            if (isRetryableStatus(statusCode) || isTransientTransportError(error)) {
+            if (!error.isGraphqlError && (isRetryableStatus(statusCode) || isTransientTransportError(error))) {
                 activeSessionState = undefined;
             }
 
@@ -1356,6 +1368,21 @@ function extractHotelNameFromHtml(html) {
     return undefined;
 }
 
+function extractCanonicalUrl(html) {
+    if (!html) return undefined;
+    const match = html.match(/<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)/i)
+        || html.match(/<link[^>]+href=["']([^"']+)["'][^>]+rel=["']canonical["']/i);
+    return cleanText(match?.[1]);
+}
+
+// Expedia answers a hotel URL that does not exist with HTTP 200 and its generic hotel
+// listing page, while the review API still returns data for the requested ID. The page
+// canonical is the only reliable signal that the served page is that property.
+function detailPageServesHotel({ canonical, hotelId }) {
+    if (!hotelId || !canonical) return true;
+    return extractHotelIdFromUrl(canonical) === hotelId;
+}
+
 async function resolveHotelName({ propertyUrl }) {
     const urlName = extractHotelNameFromUrl(propertyUrl);
     if (urlName && !isPlaceholderHotelName(urlName)) return urlName;
@@ -1371,7 +1398,7 @@ async function resolveHotelName({ propertyUrl }) {
             method: 'GET',
             headers,
             proxyUrl: session.proxyUrl,
-            timeout: 30_000,
+            timeout: WARMUP_REQUEST_TIMEOUT_MS,
             browser: session.browser,
         });
 
@@ -1401,7 +1428,7 @@ async function warmUpExpediaSession({ referer, propertyUrl, profile = getWarmupP
         method: 'GET',
         headers: buildBootstrapHeaders(),
         proxyUrl,
-        timeout: 30_000,
+        timeout: WARMUP_REQUEST_TIMEOUT_MS,
         browser: profile.browser,
     });
     const homePageId = getHeaderValue(homeResponse.headers, 'x-page-id');
@@ -1438,7 +1465,7 @@ async function warmUpExpediaSession({ referer, propertyUrl, profile = getWarmupP
                 method: 'GET',
                 headers: detailHeaders,
                 proxyUrl,
-                timeout: 30_000,
+                timeout: WARMUP_REQUEST_TIMEOUT_MS,
                 browser: profile.browser,
             });
             detailStatusCode = detailResponse.statusCode;
@@ -1453,6 +1480,15 @@ async function warmUpExpediaSession({ referer, propertyUrl, profile = getWarmupP
             }
 
             if (detailResponse.statusCode >= 200 && detailResponse.statusCode < 400 && detailPageId !== 'wildcard-challenge-handler') {
+                const expectedHotelId = extractHotelIdFromUrl(targetUrl);
+                if (!detailPageServesHotel({ canonical: extractCanonicalUrl(detailResponse.body), hotelId: expectedHotelId })) {
+                    const error = new Error(
+                        `Expedia did not serve the requested hotel page for ${targetUrl}. Check that the hotel URL or hotel ID exists.`,
+                    );
+                    error.statusCode = 404;
+                    error.isInputError = true;
+                    throw error;
+                }
                 cookieHeader = detailResponse.cookieHeader || cookieHeader;
                 pageId = detailPageId || pageId;
                 appInfo = detailAppInfo || appInfo;
@@ -1461,7 +1497,7 @@ async function warmUpExpediaSession({ referer, propertyUrl, profile = getWarmupP
                 break;
             }
         } catch (error) {
-            if (error.statusCode === 429) throw error;
+            if (error.statusCode === 429 || error.isInputError) throw error;
             log.debug('Expedia warmup target failed after homepage session', {
                 statusCode: error.statusCode,
                 message: error.message,
@@ -1476,12 +1512,6 @@ async function warmUpExpediaSession({ referer, propertyUrl, profile = getWarmupP
     const isChallengeSession = homeIsChallenge
         || (detailStatusCode === 429 && detailPageId === 'wildcard-challenge-handler');
 
-    log.info('Expedia warmup completed', {
-        homeStatusCode: homeResponse.statusCode,
-        detailStatusCode,
-        hasCookies: Boolean(cookieHeader),
-    });
-
     if (!hasValidDetailWarmup && isChallengeSession) {
         const error = new Error(`Expedia warmup did not produce a valid property/reviews session (status ${detailStatusCode || homeResponse.statusCode}, x-page-id ${detailPageId || pageId || 'missing'}).`);
         error.statusCode = isChallengeSession ? 429 : (detailStatusCode || homeResponse.statusCode || 403);
@@ -1494,6 +1524,12 @@ async function warmUpExpediaSession({ referer, propertyUrl, profile = getWarmupP
         error.statusCode = detailStatusCode || homeResponse.statusCode || 403;
         throw error;
     }
+
+    log.info('Expedia warmup completed', {
+        homeStatusCode: homeResponse.statusCode,
+        detailStatusCode,
+        hasCookies: Boolean(cookieHeader),
+    });
 
     const sessionState = {
         cookieHeader,
@@ -1532,10 +1568,20 @@ async function warmUpDirectFallback({ referer, propertyUrl } = {}) {
     throw lastError;
 }
 
-async function ensureWarmExpediaSession({ referer, propertyUrl, proxyConfiguration, reason, maxAttempts } = {}) {
+async function ensureWarmExpediaSession({ referer, propertyUrl, proxyConfiguration, reason, maxAttempts, deadlineMs = WARMUP_DEADLINE_MS } = {}) {
     let lastError;
+    let attemptsUsed = 0;
+    const startedAt = Date.now();
     const effectiveMaxAttempts = maxAttempts || (proxyConfiguration ? PROXY_WARMUP_ATTEMPTS : DIRECT_WARMUP_ATTEMPTS);
     for (let attempt = 1; attempt <= effectiveMaxAttempts; attempt++) {
+        if (attempt > 1 && warmupDeadlineReached(startedAt, Date.now(), deadlineMs)) {
+            log.warning('Stopping Expedia warmup retries at the time budget', {
+                attemptsUsed,
+                deadlineMs,
+            });
+            break;
+        }
+        attemptsUsed = attempt;
         const profile = getWarmupProfile(attempt);
         try {
             if (attempt > 1 || reason) {
@@ -1560,7 +1606,7 @@ async function ensureWarmExpediaSession({ referer, propertyUrl, proxyConfigurati
                 failureKind,
             });
             if ((statusCode === 429 || statusCode === 590 || statusCode === 403) && attempt === effectiveMaxAttempts && sharedProxyUrl) {
-                if (error.retryAfterMs) await sleep(error.retryAfterMs);
+                if (error.retryAfterMs) await sleep(boundedWarmupSleep(error.retryAfterMs, remainingWarmupMs(startedAt, Date.now(), deadlineMs), 0));
                 log.warning('Exhausted proxy warmup attempts, trying direct connection as fallback');
                 try {
                     return await warmUpDirectFallback({ referer, propertyUrl });
@@ -1576,19 +1622,20 @@ async function ensureWarmExpediaSession({ referer, propertyUrl, proxyConfigurati
                 profile: profile.name,
                 statusCode,
             });
-            await sleep(error.retryAfterMs || randomDelay(2500, 5000));
+            const waitMs = boundedWarmupSleep(error.retryAfterMs, remainingWarmupMs(startedAt, Date.now(), deadlineMs), randomDelay(2500, 5000));
+            if (waitMs >= remainingWarmupMs(startedAt, Date.now(), deadlineMs)) break;
+            await sleep(waitMs);
         }
     }
 
     const statusCode = lastError?.statusCode || lastError?.response?.statusCode;
     if (statusCode === 429 || statusCode === 590 || statusCode === 403) {
         const message = proxyConfiguration
-            ? `Expedia blocked the request after ${effectiveMaxAttempts} warmup attempts. Try a fresh residential proxy session or rerun shortly.`
+            ? `Expedia blocked the request after ${attemptsUsed} warmup attempts. Try a fresh residential proxy session or rerun shortly.`
             : 'Expedia blocked the direct session. Enable residential proxy in proxyConfiguration and rerun.';
         const error = new Error(message);
         error.statusCode = statusCode;
         error.isExpectedBlocking = true;
-        error.shouldFailActor = Boolean(proxyConfiguration);
         throw error;
     }
 
@@ -1775,6 +1822,7 @@ async function main() {
     const pendingBatchIndexByReviewId = new Map();
     let totalPushed = 0;
     let lastBlockingError;
+    let propertyDataResolved = false;
     let firstPropertyReviews = [];
     let activePropertySortValue = REVIEW_SORT_OPTIONS[reviewSortKey]?.fallbackValue;
     let activeOverlaySortValue = activePropertySortValue;
@@ -1786,7 +1834,7 @@ async function main() {
         pendingBatchIndexByReviewId.clear();
         await Dataset.pushData(batch);
         totalPushed += batch.length;
-        log.debug('Saved review batch', { source, batchSize: batch.length, totalPushed });
+        log.info(`Saved ${batch.length} reviews from ${source}. Total: ${totalPushed}/${resultsWanted}`);
     };
 
     const collectRecord = (record) => {
@@ -1829,6 +1877,7 @@ async function main() {
         });
         propertyData = firstPropertyCall.data;
         propertyPageSize = firstPropertyCall.usedSize;
+        propertyDataResolved = true;
     } catch (error) {
         if (isExpectedBlockingError(error)) throw error;
         log.warning('First property review query failed, retrying without sort value', {
@@ -1847,6 +1896,7 @@ async function main() {
             });
             propertyData = retryCall.data;
             propertyPageSize = retryCall.usedSize;
+            propertyDataResolved = true;
         } catch (retryError) {
             if (isExpectedBlockingError(retryError)) throw retryError;
             log.warning('Property review query failed after retry, using empty dataset', {
@@ -1882,6 +1932,7 @@ async function main() {
                 });
                 propertyData = sortedPropertyCall.data;
                 propertyPageSize = sortedPropertyCall.usedSize;
+                propertyDataResolved = true;
             } catch (error) {
                 activePropertySortValue = previousPropertySortValue;
                 activeOverlaySortValue = previousOverlaySortValue;
@@ -1929,6 +1980,12 @@ async function main() {
         } catch (itemError) {
             log.warning('Skipped property review normalization', { message: itemError.message });
         }
+    }
+
+    // When the first page already fills the request there are no follow-up pages to
+    // enrich these records from, so push them now instead of holding them to the end.
+    if (recordsByReviewId.size >= resultsWanted) {
+        await flushPendingBatch('property_page_0');
     }
 
     log.info('Loaded property review summary', {
@@ -2079,9 +2136,16 @@ async function main() {
         .slice(0, resultsWanted);
 
     if (!finalRecords.length) {
-        // A blocked empty run must fail instead of reporting a successful empty dataset.
+        // A run that could not read reviews must fail instead of reporting a successful
+        // run with an empty dataset, which hides blocking and response-format changes.
         if (lastBlockingError) throw lastBlockingError;
-        log.warning('No reviews extracted. Verify the startUrl or hotelId points to an Expedia hotel page with reviews. If you see 429/rate-limit warnings, enable residential proxy in proxyConfiguration and retry.');
+        if (!propertyDataResolved) {
+            throw new Error(`Could not read the review summary for hotel ${hotelId} from Expedia. Rerun shortly or try a different property.`);
+        }
+        if (totalAvailableReviews > 0) {
+            throw new Error(`Expedia reports ${totalAvailableReviews} reviews for hotel ${hotelId} but none could be extracted. The review response format may have changed.`);
+        }
+        log.info(`Hotel ${hotelId} has no published guest reviews to collect.`);
         await Actor.exit();
         return;
     }
@@ -2104,11 +2168,7 @@ try {
     if (error?.isExpectedBlocking) {
         log.error(error.message);
         await Actor.setStatusMessage(error.message);
-        if (error.shouldFailActor) {
-            await Actor.fail(error.message);
-        } else {
-            await Actor.exit();
-        }
+        await Actor.fail(error.message);
     } else {
         log.exception(error, 'Actor failed');
         await Actor.fail(error.message);
