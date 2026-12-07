@@ -175,6 +175,20 @@ Build 1.0.5, account `just_martin`, actor `XNuCck0ibxtEQUvd5`, residential Apify
 
 Content checks on the exported datasets: 20 unique review IDs per sorted run, no record missing `review_id`, `review_text`, or `rating`. `most_recent` output was published-date descending (2026-12-01, 2026-11-15, 2026-11-07, 2026-10-31, 2026-10-30). `lowest_rating` output was rating ascending (all leading records rated 2). Default order is intentionally unsorted.
 
+## Cloud Re-check After the Profile Change (December 7, 2026)
+
+Build 1.0.6, actor `XNuCck0ibxtEQUvd5`, residential Apify Proxy.
+
+| Case | Status | Items | Warmups | Duration |
+|---|---|---:|---:|---:|
+| `{}` (schema defaults) | SUCCEEDED | 20 | 1 | 19 s |
+| `review_sort: most_recent`, 20 | SUCCEEDED | 20 | 1 | 33 s |
+| `review_sort: lowest_rating`, 20 | SUCCEEDED | 20 | 1 | 46 s |
+| `results_wanted: 50` | SUCCEEDED | 50 | 1 | 24 s |
+| `hotelId: 999999999` | FAILED | 0 | 0 | 16 s |
+
+Every successful run used one warmup. The sorted runs applied `NEWEST_TO_OLDEST` and `LOWEST_TO_HIGHEST_RATED`; the exported records were published-date descending and rating ascending, 20 unique review IDs each.
+
 ## Failure Log
 
 ### 2026-12-07: desktop impit profiles all blocked, mobile profiles pass
