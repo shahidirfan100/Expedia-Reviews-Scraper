@@ -80,10 +80,29 @@ Implementation notes:
 
 ### impit version and browser-profile validation
 
-- The runtime dependency is `impit` pinned to exactly `0.14.5`. That version is not the latest release; it is the newest version whose chrome fingerprint Expedia still serves (see the failure log below). `package-lock.json` is committed and the Dockerfile installs with `npm ci`, so a build cannot silently pick a newer impit.
-- Every profile the actor uses is validated at startup by constructing it against the installed impit build. A profile the installed version no longer supports is skipped with a debug log instead of crashing the run, so an impit upgrade cannot hard-fail the actor.
-- Candidate rotation order (newest first): `chrome142`, `chrome136`, `chrome131`, `chrome124`, `firefox144`, `firefox135`, `firefox133`. If none construct, the actor falls back to the generic `chrome` profile.
-- All impit runtime profile strings (`chrome*`, `firefox*`, `okhttp*`, `ios18`) construct successfully on `0.14.5`. A direct probe of every profile from a non-residential IP returned the same `wildcard-challenge-handler` response for each one, confirming the challenge is IP/reputation-based rather than profile-specific. Profile differences can only be validated on residential sessions; the confirmed working set remains the current Chrome/Firefox impersonations above. Mobile/app profiles (`okhttp*`, `ios18`) stay excluded from this desktop GraphQL flow.
+- The runtime dependency is `impit` pinned to exactly `0.14.9`, the current release at the time of measurement. The pin is exact so a build cannot move to an unmeasured fingerprint.
+- Every profile the actor uses is validated at startup by constructing it against the installed impit build. A profile the installed version no longer supports is skipped with a debug log instead of crashing the run.
+- Rotation order, tested first: `okhttp4`, `okhttp5`, `okhttp3`, `ios18`. If none construct, the actor falls back to the generic `chrome` profile.
+- Measured on 2026-12-07 with residential Apify Proxy, two trials per profile, homepage plus the hotel page for 438504:
+
+| Profile | impit 0.14.9 | impit 0.14.5 |
+|---|---|---|
+| chrome | 0/2 (429 Too Many Requests) | 2/2 |
+| chrome142 | 0/2 (429) | 2/2 |
+| chrome136 | 0/2 (429) | 1/2, one Bot or Not challenge |
+| chrome131 | 0/2 (Bot or Not) | 2/2 |
+| chrome124 | 0/2 (429) | 2/2 |
+| firefox144 | 0/2 (Bot or Not) | 0/2 |
+| firefox135 | 0/2 (Bot or Not) | 1/2, hotel page returned 429 |
+| firefox133 | 0/2 (Bot or Not) | 0/2 |
+| okhttp4 | 2/2 | 2/2 |
+| okhttp5 | 2/2 | not measured |
+| okhttp3 | 1/2, one hotel-page 429 | not measured |
+| ios18 | 2/2 | not measured |
+
+0.14.9 blocks every desktop Chrome and Firefox impersonation. The mobile profiles pass on both the homepage and the hotel page. Firefox passed at most once in six trials on 0.14.5, so it is gone from the rotation. The full actor flow then ran three times on 0.14.9 with `okhttp4` and returned 5 reviews each time in 15 to 27 seconds, so the mobile fingerprint also works for the GraphQL review calls, not only for the page warmup.
+
+The mobile TLS fingerprint is paired with the desktop request headers this GraphQL flow needs. That pairing is measured as working, not assumed. If Expedia starts correlating them, the fallbacks are all mobile too, and the next option to measure is a request header set that matches the fingerprint.
 
 ### Failure hardening
 
@@ -158,6 +177,15 @@ Content checks on the exported datasets: 20 unique review IDs per sorted run, no
 
 ## Failure Log
 
+### 2026-12-07: desktop impit profiles all blocked, mobile profiles pass
+
+| | |
+|---|---|
+| Symptom | After moving to impit 0.14.9 the actor failed every warmup: 12 attempts, then "Expedia blocked the request after 12 warmup attempts". |
+| Cause | 0.14.9 blocks every desktop Chrome and Firefox impersonation Expedia serves: chrome, chrome142, chrome136, chrome124 return a 246-byte 429, chrome131 and all three Firefox profiles return the Bot or Not challenge. Only the mobile fingerprints return 200. The rotation had been built from Chrome and Firefox profiles, so each run spent its budget on profiles that cannot pass. Firefox was already near-useless on 0.14.5 (1 success in 6 trials). |
+| Fix | Rotation is now okhttp4, okhttp5, okhttp3, ios18, in tested-first order. impit stays pinned to the exact tested release. |
+| Verification | Profile matrix in the section above. Full actor runs on 0.14.9 with okhttp4: 3/3 returned 5 reviews in 15 to 27 s. Six more local runs covered default, most_recent, lowest_rating and 50 results, all succeeded in 16 to 45 s. |
+
 ### 2026-12-04: sorted runs burned six sessions on a deterministic GraphQL error
 
 | | |
@@ -204,4 +232,4 @@ Content checks on the exported datasets: 20 unique review IDs per sorted run, no
 | Fix | `impit` pinned to exactly `0.14.5`, `package-lock.json` committed, Dockerfile switched to `npm ci`. |
 | Verification | Local run saved 5 reviews (1512 available for hotel 438504). Cloud run `2gP7lCNfHy8VsYEzt` on build 1.0.1 succeeded with 20 unique reviews. |
 
-Chrome profiles remain the only working family; firefox profiles stay in the rotation as a fallback but are currently rejected by Expedia. If a future run starts failing after a dependency or image change, check the installed impit version first.
+Chrome profiles remain the only working family; firefox profiles stay in the rotation as a fallback but are currently rejected by Expedia. Superseded 2026-12-07: with impit 0.14.9 every desktop profile is rejected and the actor now uses the measured mobile profile set. If a future run starts failing after a dependency or image change, check the installed impit version first.

@@ -11,17 +11,14 @@ await Actor.init();
 
 const HOME_URL = 'https://www.expedia.com/';
 const GRAPHQL_URL = 'https://www.expedia.com/graphql';
-// Confirmed current Chrome/Firefox impersonation profiles, newest first. These are
-// validated against the installed impit version at runtime so an impit upgrade that
-// adds or removes a profile cannot crash the actor.
+// Measured on impit 0.14.9 (see API_DISCOVERY.md): every desktop Chrome and Firefox
+// impersonation returns 429 from Expedia's edge, while the mobile profiles return 200
+// on both the homepage and a hotel page. Only these are used, in tested-first order.
 const WARMUP_PROFILE_CANDIDATES = [
-    'chrome142',
-    'chrome136',
-    'chrome131',
-    'chrome124',
-    'firefox144',
-    'firefox135',
-    'firefox133',
+    'okhttp4',
+    'okhttp5',
+    'okhttp3',
+    'ios18',
 ];
 const REVIEWS_DETAIL_PAGE_ID_FALLBACK = 'page.Hotel-Information,U,10';
 const REVIEWS_DETAIL_CLIENT_INFO_FALLBACK = 'shopping-pwa,unknown,us-east-1';
